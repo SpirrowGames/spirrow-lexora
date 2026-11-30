@@ -326,16 +326,26 @@ class TestKeysAndDefinitions:
         self, tmp_path: Path, path: str, field: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """PR-gate on #123: OpenAI allows ``tools: null`` / ``functions:
-        null``; null holds no definition, so it is not a shape error."""
+        null``; null holds no definition, so it is not a shape error.
+
+        These routes drop a null field before ingress (``exclude_none``),
+        so "unchanged" here means: a redact tier sends exactly what a
+        plain tier sends. Preservation of an explicit ``None`` inside the
+        gate is pinned by ``tests/test_ingress_gate_redact.py::
+        TestToolDefinitions::test_null_definitions_are_left_as_sent``."""
         body: dict[str, Any] = {"model": "naysayer-gemini", "messages": [{"role": "user", "content": "hi"}]}
         if path == "/v1/messages":
             body["max_tokens"] = 16
         body[field] = None
-        response, primary, log = self._post(tmp_path, path, body, REDACT_ONLY, monkeypatch)
-        assert response.status_code == 200, response.text
-        assert _called(primary)
-        assert _sent(primary).get(field) is None
-        log.error.assert_not_called()
+        sent: dict[bool, dict[str, Any]] = {}
+        for ingress in (PLAIN, REDACT_ONLY):
+            run = tmp_path / str(ingress.redact)
+            run.mkdir()
+            response, primary, log = self._post(run, path, body, ingress, monkeypatch)
+            assert response.status_code == 200, response.text
+            log.error.assert_not_called()
+            sent[ingress.redact] = _sent(primary)
+        assert sent[True] == sent[False]
 
     @pytest.mark.parametrize("value", [{"name": "x"}, ["x"]], ids=["not-a-list", "not-an-object"])
     def test_definitions_of_another_shape_answer_500(

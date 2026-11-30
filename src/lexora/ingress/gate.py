@@ -248,8 +248,8 @@ def redact_request_full(request: dict[str, Any]) -> Redactor:
     ``tools`` and ``functions`` are checked first, not rewritten: see
     ``check_definitions``. A ``None`` value (OpenAI allows ``null`` for
     both) holds no definition and is left as sent (PR-gate on #123;
-    pinned by ``tests/api/test_ingress_routes.py::TestKeysAndDefinitions::
-    test_null_definitions_reach_the_backend_unchanged``)."""
+    pinned by ``tests/test_ingress_gate_redact.py::TestToolDefinitions::
+    test_null_definitions_are_left_as_sent``)."""
     for key in ("tools", "functions"):
         definitions = request.get(key)
         if definitions is not None:
