@@ -24,7 +24,11 @@ as before.
   system, every message, every content block (``tool_use`` input,
   ``thinking`` and unknown block types included; binary media excepted),
   OpenAI ``tool_calls`` / ``function_call`` arguments, a completion prompt,
-  an embeddings input -- is redacted in place. If the scanner raises, the
+  an embeddings input -- is redacted in place. Keys of structured data
+  (``tool_use`` input, arguments, unknown blocks) are redacted like values;
+  a rewritten key that collides with another key of the same object stops
+  the request. Tool definitions (``tools`` / ``functions``) are never
+  rewritten: any hit in them stops the request. If the scanner raises, the
   request fails and no backend is called (ADR-14 §7.3 失敗したとき).
 """
 
@@ -57,6 +61,26 @@ N3_ROUTE_VALUE_LOG_CHARS = 32
 
 class RedactionFailed(Exception):
     """The scanner raised; the request must not reach a backend."""
+
+
+class KeyCollision(Exception):
+    """A redacted JSON key equals another key of the same object.
+
+    Merging the two would silently drop history, so the request is not
+    sent (``apply_ingress`` turns this into ``RedactionFailed``). The
+    message carries no key text. T-ingress-json-keys-not-redacted msg-1184
+    §2; pinned by
+    ``tests/test_ingress_gate_redact.py::TestJsonKeys::test_key_collision_raises``."""
+
+
+class DefinitionRedacted(Exception):
+    """A tool definition (``tools`` / ``functions``) holds text the ingress
+    rules would change, or is not a list of objects.
+
+    Definitions are the names and shapes the model calls tools by, so they
+    are never rewritten; the request is not sent instead. The message
+    carries no definition text. T-ingress-json-keys-not-redacted msg-1186
+    §3, msg-1190."""
 
 
 @dataclass(frozen=True)
@@ -94,15 +118,29 @@ def _redact_json(
     as serialized, quotes included -- and when that value is an object or a
     list, every scalar in it is redacted (the window's "redact more when
     unsure", without a line count to apply). ``skip`` names structural
-    keys left alone at this level only: deeper down they are user data."""
+    keys left alone at this level only: deeper down they are user data.
+
+    Every other string key is redacted with the same ``redactor`` as the
+    values (so a secret in a key and in a text gets the same ``#n``), and
+    counted. The D-1 key-name test is made on the key as sent, before it is
+    rewritten. A rewritten key equal to another key of the same object
+    raises ``KeyCollision`` (T-ingress-json-keys-not-redacted msg-1184,
+    msg-1188 §A; pinned by ``tests/test_ingress_gate_redact.py::TestJsonKeys``)."""
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for key, item in value.items():
             if isinstance(key, str) and key in skip and not sensitive:
-                out[key] = item
-                continue
-            key_sensitive = sensitive or (isinstance(key, str) and is_key_name(key))
-            out[key] = _redact_json(item, redactor, sensitive=key_sensitive)
+                new_key: Any = key
+                new_item = item
+            else:
+                key_sensitive = sensitive or (isinstance(key, str) and is_key_name(key))
+                new_key = redactor.redact(key) if isinstance(key, str) else key
+                if new_key != key and new_key in value:
+                    raise KeyCollision("a redacted key collides with another key")
+                new_item = _redact_json(item, redactor, sensitive=key_sensitive)
+            if new_key in out:
+                raise KeyCollision("a redacted key collides with another key")
+            out[new_key] = new_item
         return out
     if isinstance(value, list):
         return [_redact_json(item, redactor, sensitive=sensitive) for item in value]
@@ -205,7 +243,22 @@ def redact_request_full(request: dict[str, Any]) -> Redactor:
     ``/v1/messages`` adapter turns ``system`` into the first message) --
     its ``content`` blocks of any type but binary media, OpenAI
     ``tool_calls`` / ``function_call`` arguments and its other text fields
-    -- plus ``system`` if still present, ``prompt`` and ``input``."""
+    -- plus ``system`` if still present, ``prompt`` and ``input``.
+
+    ``tools`` and ``functions`` are checked first, not rewritten: see
+    ``check_definitions``. A ``None`` value (OpenAI allows ``null`` for
+    both) holds no definition and is left as sent (PR-gate on #123;
+    pinned by ``tests/test_ingress_gate_redact.py::TestToolDefinitions::
+    test_null_definitions_are_left_as_sent``)."""
+    for key in ("tools", "functions"):
+        definitions = request.get(key)
+        if definitions is not None:
+            if not isinstance(definitions, list):
+                raise DefinitionRedacted(f"'{key}' is not a list")
+            for definition in definitions:
+                if not isinstance(definition, dict):
+                    raise DefinitionRedacted(f"an element of '{key}' is not an object")
+                check_definitions(definition)
     redactor = Redactor()
     messages = request.get("messages")
     if isinstance(messages, list):
@@ -355,8 +408,9 @@ def check_keys(value: Any) -> None:
 
     Uses a throwaway ``Redactor`` so a hit does not count toward the
     request's ``redactions``: nothing is sent, so nothing was redacted.
-    Shared with the tier path, whose JSON keys are tracked in
-    T-ingress-json-keys-not-redacted (not applied there by this change)."""
+    Used by the decide path only: the tier path rewrites history keys
+    instead (``_redact_json``) and checks tool definitions with
+    ``check_definitions`` (T-ingress-json-keys-not-redacted msg-1184 §4)."""
     probe = Redactor()
     stack: list[Any] = [value]
     while stack:
@@ -368,6 +422,31 @@ def check_keys(value: Any) -> None:
                 stack.append(child)
         elif isinstance(item, list):
             stack.extend(item)
+
+
+def check_definitions(value: Any) -> None:
+    """Raise ``DefinitionRedacted`` when any string key or string value at
+    any depth of ``value`` (lists included) is changed by the ingress rules.
+
+    Each key and each string is scanned on its own, with a throwaway
+    ``Redactor``. Structural keys are not skipped, and no D-1 key name
+    forces the redaction of what is under it: a schema property named like
+    a credential is a type name, not a credential's value. Numbers, bools
+    and None are not scanned (T-ingress-json-keys-not-redacted msg-1190;
+    pinned by ``tests/test_ingress_gate_redact.py::TestToolDefinitions``)."""
+    probe = Redactor()
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and probe.redact(key) != key:
+                    raise DefinitionRedacted("a tool definition key matched a redaction rule")
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str) and probe.redact(item) != item:
+            raise DefinitionRedacted("a tool definition text matched a redaction rule")
 
 
 @dataclass(frozen=True)
