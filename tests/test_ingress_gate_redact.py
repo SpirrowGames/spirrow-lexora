@@ -357,6 +357,12 @@ class TestToolDefinitions:
         with pytest.raises(DefinitionRedacted):
             redact_request({"tools": [{"foo": PREFIXED}]})
 
+    def test_null_definitions_are_left_as_sent(self) -> None:
+        """PR-gate on #123: ``null`` is not a shape error."""
+        request = {"messages": [{"role": "user", "content": "hi"}], "tools": None, "functions": None}
+        assert not redact_request(request)
+        assert request["tools"] is None and request["functions"] is None
+
     @pytest.mark.parametrize(
         "request_",
         [{"tools": {"name": "x"}}, {"functions": "x"}, {"tools": ["x"]}, {"functions": [{"name": "x"}, 3]}],

@@ -314,6 +314,29 @@ class TestKeysAndDefinitions:
         assert response.status_code == 200, response.text
         assert SECRET in repr(_sent(primary)[field])
 
+    @pytest.mark.parametrize(
+        ("path", "field"),
+        [
+            pytest.param("/v1/chat/completions", "tools", id="chat-tools"),
+            pytest.param("/v1/chat/completions", "functions", id="chat-functions"),
+            pytest.param("/v1/messages", "tools", id="messages-tools"),
+        ],
+    )
+    def test_null_definitions_reach_the_backend_unchanged(
+        self, tmp_path: Path, path: str, field: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR-gate on #123: OpenAI allows ``tools: null`` / ``functions:
+        null``; null holds no definition, so it is not a shape error."""
+        body: dict[str, Any] = {"model": "naysayer-gemini", "messages": [{"role": "user", "content": "hi"}]}
+        if path == "/v1/messages":
+            body["max_tokens"] = 16
+        body[field] = None
+        response, primary, log = self._post(tmp_path, path, body, REDACT_ONLY, monkeypatch)
+        assert response.status_code == 200, response.text
+        assert _called(primary)
+        assert _sent(primary).get(field) is None
+        log.error.assert_not_called()
+
     @pytest.mark.parametrize("value", [{"name": "x"}, ["x"]], ids=["not-a-list", "not-an-object"])
     def test_definitions_of_another_shape_answer_500(
         self, tmp_path: Path, value: Any, monkeypatch: pytest.MonkeyPatch
