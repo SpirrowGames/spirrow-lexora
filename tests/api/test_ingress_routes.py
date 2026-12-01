@@ -62,6 +62,37 @@ def _sent(backend: MagicMock) -> dict[str, Any]:
     raise AssertionError("backend not called")
 
 
+#: (route, request field, definition form): Anthropic ``tools`` on
+#: /v1/messages, OpenAI ``tools[].function`` and legacy ``functions`` on
+#: /v1/chat/completions (msg-1188 §B (a)/(b)/(c)).
+_DEFINITION_ROUTES = [
+    pytest.param("/v1/messages", "tools", "anthropic", id="anthropic"),
+    pytest.param("/v1/chat/completions", "tools", "openai", id="openai"),
+    pytest.param("/v1/chat/completions", "functions", "openai-functions", id="openai-functions"),
+]
+
+
+def _tool_definition(form: str, secret: str | None, where: str | None) -> dict[str, Any]:
+    description = "log in" + (f" with {secret}" if where == "description" else "")
+    prop = secret if where == "property-key" and secret else "note"
+    spec: dict[str, Any] = {"type": "string", "description": "free text for the tool"}
+    if where == "enum-value":
+        spec["enum"] = ["a", secret]
+    schema = {"type": "object", "properties": {prop: spec}}
+    if form == "anthropic":
+        return {"name": "login_service", "description": description, "input_schema": schema}
+    function = {"name": "login_service", "description": description, "parameters": schema}
+    return {"type": "function", "function": function} if form == "openai" else function
+
+
+def _definition_body(path: str, field: str, definition: dict[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {"model": "naysayer-gemini", "messages": [{"role": "user", "content": "hi"}]}
+    if path == "/v1/messages":
+        body["max_tokens"] = 16
+    body[field] = [definition]
+    return body
+
+
 class TestN3Route:
     @pytest.mark.parametrize(("path", "body"), ALL_ROUTES)
     def test_v1_reaches_the_tier_backend(self, tmp_path: Path, path: str, body: dict[str, Any]) -> None:
@@ -213,6 +244,117 @@ class TestRedaction:
         with sqlite3.connect(tmp_path / "c.db") as conn:
             rows = conn.execute("SELECT redactions, redaction_extent FROM request_costs ORDER BY id").fetchall()
         assert rows == [("key:2", f"key:2/{2 * len(SECRET)}"), (None, None)]
+
+
+class TestKeysAndDefinitions:
+    """T-ingress-json-keys-not-redacted (msg-1184 §2, msg-1188 §B, msg-1190)
+    through the real handlers: a key collision or a hit in a tool definition
+    answers 500, calls no backend and logs no definition text."""
+
+    def _post(
+        self, tmp_path: Path, path: str, body: dict[str, Any], ingress: TierIngress, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[Any, MagicMock, MagicMock]:
+        log = MagicMock()
+        monkeypatch.setattr(gate, "logger", log)
+        primary = _backend()
+        app = _app(primary, CostTracker(tmp_path / "c.db"))
+        _wire(app, ingress)
+        response = TestClient(app, raise_server_exceptions=False).post(path, json=body)
+        return response, primary, log
+
+    def test_key_collision_answers_500(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        label = Redactor().redact(SECRET)
+        body = {
+            "model": "naysayer-gemini",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t", "name": "f", "input": {SECRET: "a", label: "b"}}],
+                }
+            ],
+        }
+        response, primary, log = self._post(tmp_path, "/v1/messages", body, REDACT_ONLY, monkeypatch)
+        assert response.status_code == 500
+        assert not _called(primary)
+        assert SECRET not in response.text and SECRET not in repr(log.mock_calls)
+        log.error.assert_called_once_with("ingress_redaction_failed", tier="naysayer-gemini", error_type="KeyCollision")
+
+    @pytest.mark.parametrize(("path", "field", "form"), _DEFINITION_ROUTES)
+    @pytest.mark.parametrize("where", ["description", "property-key", "enum-value"])
+    def test_a_secret_in_a_definition_answers_500(
+        self, tmp_path: Path, path: str, field: str, form: str, where: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = _definition_body(path, field, _tool_definition(form, SECRET, where))
+        response, primary, log = self._post(tmp_path, path, body, REDACT_ONLY, monkeypatch)
+        assert response.status_code == 500
+        assert not _called(primary)
+        assert _rows(tmp_path / "c.db") == []
+        assert SECRET not in response.text and SECRET not in repr(log.mock_calls)
+        log.error.assert_called_once_with(
+            "ingress_redaction_failed", tier="naysayer-gemini", error_type="DefinitionRedacted"
+        )
+
+    @pytest.mark.parametrize(("path", "field", "form"), _DEFINITION_ROUTES)
+    def test_clean_definitions_reach_the_backend_unchanged(
+        self, tmp_path: Path, path: str, field: str, form: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        definition = _tool_definition(form, None, None)
+        body = _definition_body(path, field, definition)
+        response, primary, _log = self._post(tmp_path, path, body, REDACT_ONLY, monkeypatch)
+        assert response.status_code == 200, response.text
+        assert _sent(primary)[field] == [definition]
+
+    @pytest.mark.parametrize(("path", "field", "form"), _DEFINITION_ROUTES)
+    def test_redact_false_does_not_check_definitions(
+        self, tmp_path: Path, path: str, field: str, form: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = _definition_body(path, field, _tool_definition(form, SECRET, "description"))
+        response, primary, _log = self._post(tmp_path, path, body, PLAIN, monkeypatch)
+        assert response.status_code == 200, response.text
+        assert SECRET in repr(_sent(primary)[field])
+
+    @pytest.mark.parametrize(
+        ("path", "field"),
+        [
+            pytest.param("/v1/chat/completions", "tools", id="chat-tools"),
+            pytest.param("/v1/chat/completions", "functions", id="chat-functions"),
+            pytest.param("/v1/messages", "tools", id="messages-tools"),
+        ],
+    )
+    def test_null_definitions_reach_the_backend_unchanged(
+        self, tmp_path: Path, path: str, field: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR-gate on #123: OpenAI allows ``tools: null`` / ``functions:
+        null``; null holds no definition, so it is not a shape error.
+
+        These routes drop a null field before ingress (``exclude_none``),
+        so "unchanged" here means: a redact tier sends exactly what a
+        plain tier sends. Preservation of an explicit ``None`` inside the
+        gate is pinned by ``tests/test_ingress_gate_redact.py::
+        TestToolDefinitions::test_null_definitions_are_left_as_sent``."""
+        body: dict[str, Any] = {"model": "naysayer-gemini", "messages": [{"role": "user", "content": "hi"}]}
+        if path == "/v1/messages":
+            body["max_tokens"] = 16
+        body[field] = None
+        sent: dict[bool, dict[str, Any]] = {}
+        for ingress in (PLAIN, REDACT_ONLY):
+            run = tmp_path / str(ingress.redact)
+            run.mkdir()
+            response, primary, log = self._post(run, path, body, ingress, monkeypatch)
+            assert response.status_code == 200, response.text
+            log.error.assert_not_called()
+            sent[ingress.redact] = _sent(primary)
+        assert sent[True] == sent[False]
+
+    @pytest.mark.parametrize("value", [{"name": "x"}, ["x"]], ids=["not-a-list", "not-an-object"])
+    def test_definitions_of_another_shape_answer_500(
+        self, tmp_path: Path, value: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = {"model": "naysayer-gemini", "messages": [{"role": "user", "content": "hi"}], "tools": value}
+        response, primary, _log = self._post(tmp_path, "/v1/chat/completions", body, REDACT_ONLY, monkeypatch)
+        assert response.status_code == 500
+        assert not _called(primary)
 
 
 class TestShadowRow:
