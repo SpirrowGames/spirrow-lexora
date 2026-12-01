@@ -65,7 +65,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1189,6 +1189,14 @@ class CodexBackend(Backend):
         record = self._check_records()
         return await self._check_version(record)
 
+    def _recheck_gate(self) -> None:
+        """The gate's record and data-control checks, again, with the slot held.
+
+        Raises ``CodexNotVerifiedError`` (see ``_run_gated``).
+        """
+        self._check_records()
+        self._check_data_controls()
+
     def _check_records(self) -> VerificationRecord:
         """The record half of ``_ensure_verified`` (S-1'', msg-429).
 
@@ -1387,6 +1395,7 @@ class CodexBackend(Backend):
         timeout: float | None = None,
         progress: ExecProgress | None = None,
         slot_wait_s: float | None = None,
+        before_spawn: Callable[[], None] | None = None,
     ) -> tuple[CodexRun, EventFindings]:
         """Start ``codex exec`` and collect its output. NO side effects.
 
@@ -1407,6 +1416,10 @@ class CodexBackend(Backend):
         ``progress.spawned`` is set just before the spawn is attempted, so
         the caller can tell "cancelled while queued" (codex never ran) from
         "cancelled while running".
+
+        ``before_spawn`` runs once the slot is held and before the spawn; if
+        it raises, nothing is spawned, the slot is given back and the
+        exception propagates (``progress.spawned`` stays False).
         """
         workdir = tempfile.mkdtemp(prefix="lexora-codex-")
         last_message_path = str(Path(workdir) / LAST_MESSAGE_FILE)
@@ -1415,6 +1428,8 @@ class CodexBackend(Backend):
         try:
             await self._acquire_slot(slot_wait_s, limit)
             try:
+                if before_spawn is not None:
+                    before_spawn()
                 if progress is not None:
                     progress.spawned = True
                 try:
@@ -1554,6 +1569,16 @@ class CodexBackend(Backend):
         ``codex_timeout_s`` / ``slot_wait_s``; ``None`` keeps the backend's
         own timeout and an unbounded wait for the slot. A slot timeout is a
         failure before the spawn: the run is finished, never latched.
+
+        The record and data-control checks run again once the slot is held
+        (2026-12-01): the gate was read when the request arrived, and a
+        request queued behind a run that then latched must not start codex
+        after the latch. On 2026-11-30 two queued preflights started codex at
+        23:19:47.8Z and 23:19:51.9Z, after violation 5633 had closed the gate
+        at 23:19:47.7Z. A refusal there is a
+        failure before the spawn (the run is finished, never latched) with
+        the same ``CodexNotVerifiedError`` the entry check raises. Quota and
+        failure holds are not re-read: they are about capacity, not safety.
         """
         availability = availability if availability is not None else await self.codex_availability()
         if availability.error is not None:
@@ -1574,7 +1599,12 @@ class CodexBackend(Backend):
             pending: BaseException | None
             try:
                 run, findings = await self._execute(
-                    prompt, model, timeout=timeout, progress=progress, slot_wait_s=slot_wait_s
+                    prompt,
+                    model,
+                    timeout=timeout,
+                    progress=progress,
+                    slot_wait_s=slot_wait_s,
+                    before_spawn=self._recheck_gate,
                 )
             except CodexTimeout as exc:
                 latch, pending = ["aborted:timeout"], exc
