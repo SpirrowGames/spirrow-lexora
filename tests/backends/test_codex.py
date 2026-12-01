@@ -1407,3 +1407,74 @@ class TestVerifyOverridePrecedence:
                     ):
                         callers.append((path.name, func.name))
         assert callers == [("codex.py", "_execute")]
+
+
+# --------------------------------------------------------------------------
+# The gate is read again once the slot is held (2026-12-01)
+# --------------------------------------------------------------------------
+
+
+class TestGateRecheckAfterSlot:
+    """A request that passed the gate and then waited for the slot must not
+    start codex if the gate closed while it waited. On 2026-11-30 two
+    queued preflights started codex right after violation 5633 latched."""
+
+    @pytest.fixture
+    def spawns(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+        calls: list[tuple[Any, ...]] = []
+        real = asyncio.create_subprocess_exec
+
+        async def counting(*args: Any, **kwargs: Any) -> Any:
+            calls.append(args)
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", counting)
+        return calls
+
+    async def _queued(self, backend: CodexBackend) -> asyncio.Task[Any]:
+        backend._semaphore = asyncio.Semaphore(0)  # the slot is held by another run
+        task = asyncio.create_task(backend.chat_completions(REQUEST))
+        await asyncio.sleep(0.2)
+        assert not task.done() and len(backend.state_store.unfinished_runs()) == 1
+        return task
+
+    async def test_a_latch_while_queued_stops_the_spawn(self, tmp_path: Path, spawns: list[Any]) -> None:
+        backend = make_backend(tmp_path)
+        record_pass(backend)
+        task = await self._queued(backend)
+        # The run holding the slot latches, then gives the slot back.
+        backend.state_store.record_violation(
+            "codex", '["aborted:timeout"]', codex_version=VERSION, config_hash=backend.config_hash()
+        )
+        backend._semaphore.release()
+        with pytest.raises(CodexNotVerifiedError) as exc:
+            await task
+        assert exc.value.reason == "tool_use_violation"
+        assert spawns == []
+        # Refused before the spawn: the run is paired, nothing new is latched.
+        assert backend.state_store.unfinished_runs() == []
+        assert [v.detail for v in backend.state_store.violations()] == ['["aborted:timeout"]']
+        # The slot was given back.
+        assert not backend._semaphore.locked()
+
+    async def test_expired_data_controls_while_queued_stop_the_spawn(
+        self, tmp_path: Path, spawns: list[Any]
+    ) -> None:
+        backend = make_backend(tmp_path)
+        record_pass(backend)
+        task = await self._queued(backend)
+        old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+        (tmp_path / "codex_data_controls.yaml").write_text(f'data_controls_verified_at: "{old}"\n', encoding="utf-8")
+        backend._semaphore.release()
+        with pytest.raises(CodexNotVerifiedError) as exc:
+            await task
+        assert exc.value.reason == "data_controls_unverified" and spawns == []
+        assert backend.state_store.unfinished_runs() == []
+
+    async def test_an_open_gate_still_runs_after_the_wait(self, tmp_path: Path, spawns: list[Any]) -> None:
+        backend = make_backend(tmp_path)
+        record_pass(backend)
+        task = await self._queued(backend)
+        backend._semaphore.release()
+        await task
+        assert len(spawns) == 1 and backend.state_store.unfinished_runs() == []
