@@ -1,0 +1,14 @@
+# Lexora codex auto-heal (deploy/RUNBOOK.md §12). A systemd *user* unit of the
+# account that runs spirrow-lexora (it reads that process's environment and
+# writes the shared codex state DB). Install: RUNBOOK §12.
+[Unit]
+Description=Lexora: reopen codex after a timeout latch, or say what a human must do
+
+[Service]
+Type=oneshot
+ExecStart=%h/services/spirrow/spirrow-lexora/scripts/codex_autoheal.sh
+# magickit board, stop section (PUT /v1/stops/{host}); remove to stop reporting.
+Environment=LEXORA_AUTOHEAL_BOARD_URL=http://127.0.0.1:8113
+MemoryMax=1G
+TimeoutStartSec=300
+Nice=10

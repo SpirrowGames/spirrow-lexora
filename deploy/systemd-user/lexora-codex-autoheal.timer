@@ -1,0 +1,12 @@
+# Every 5 minutes. The board shows a red band when this host's report is
+# older than 20 minutes (stale_after_seconds=1200 in the tool).
+[Unit]
+Description=Run the Lexora codex auto-heal every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
