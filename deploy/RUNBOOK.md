@@ -11,6 +11,7 @@
 > 以下で「Gemini にフォールバック」「Gemini が答える」とある箇所は、`codex_only` では「断られる（naysayer はその間止まる）」と読み替えてください。通知（6）は `codex unavailable STARTED / CONTINUING / ENDED` として同じ webhook に届きます。
 > deploy の再起動で codex が閉じたままにならないよう、リリースの手順に codex の復帰を組み込みました（下の 11）。
 > 下の 9 は、2026-10-13〜11-04 に行った `fallback` mode への切替の記録です。いまのリリースの手順は 11 です。
+> **2026-12-01 から、タイムアウトの latch は自動で外れます**（下の 12。5 分ごとの timer）。自動で直せない停止は、magickit のボードの「停止」欄に「人がやること」付きで出ます。
 
 ---
 
@@ -56,6 +57,10 @@
 | `data_controls_unverified` | ChatGPT アカウントのデータ設定（学習に使わない設定）を人が確かめた記録が無い・読めない・30 日を過ぎた | 下の 8 |
 
 ## 3. latch の解除（`tool_use_violation` / `run_unfinished`）
+
+> `["aborted:timeout"]` の違反で、ツールの使用の記録が無いものは、下の 12 の timer が自動で外します。ここに来るのは、それ以外か、12 が条件外と判断したものです（理由はボードの「停止」欄と Discord に出ます）。
+> 調べている間に timer が動かないようにするには `systemctl --user stop lexora-codex-autoheal.timer`、終わったら `start` します。
+> コマンドは、動いているサービスの環境で実行してください（`LEXORA_CODEX_RO_BINDS` が config hash に入るため）。例: `pid=$(systemctl show -p MainPID --value spirrow-lexora.service); mapfile -d '' e < /proc/$pid/environ; env -i "${e[@]}" venv/bin/python -m lexora.tools.verify_codex ...`
 
 1. `data/codex.db`（設定の `codex.state_db_path`）の違反と、未完了の run を調べます。原因を確かめてから次に進んでください。
 2. 解除します。
@@ -384,4 +389,49 @@ magickit の deploy runner は、spirrow-lexora の再起動の前後で次の 2
 
 ```sh
 python -m lexora.tools.codex_restore --restart-started-at <ISO> --restart-finished-at <ISO> --dry-run
+```
+
+## 12. タイムアウトの latch の自動解除と、止まったときの知らせ（2026-12-01、Takahito）
+
+きっかけ: 2026-11-30 23:15:17Z、mindwire が Einstein のターンの前に撃つ短い呼び出しで、codex がモデルの応答を 1 件も受け取らないまま 270 秒の上限で切られました（violation 5633、`["aborted:timeout"]`）。`codex_only` なので naysayer は 13 時間止まり、その間の Discord 通知（`reason=timeout` → `reason=tool_use_violation`）からは、何をすればよいかが分かりませんでした。
+
+### 何をするか
+
+systemd の user timer（`deploy/systemd-user/lexora-codex-autoheal.timer`）が 5 分ごとに `scripts/codex_autoheal.sh` → `python -m lexora.tools.codex_autoheal` を実行します。サービスの環境（`/proc/<MainPID>/environ`）で動くのは `post_restart.sh` と同じ理由です。
+
+1. `GET /v1/naysayer/status` を読みます。開いていれば何もしません。
+2. **自動で外すのは、次の全部がそろったときだけです。**
+   - 未解除の違反がちょうど 1 件で、中身がちょうど `["aborted:timeout"]`
+   - 未完了の run がちょうど 1 件で、止められた codex の開始時刻（`violation.at - codex_timeout_s`）と合う（slot 待ちの `slot_wait_s` までは前でよい）
+   - `inflight_runs == 0`（slot を待っている要求が無い）
+   - その時刻に始まった codex の session log（`<codex_home>/sessions/**/rollout-*.jsonl`、verify の模擬 provider のものを除く）がちょうど 1 本で、止められた後に書かれておらず、**ツールを使わない本番の run が書く記録しか無い**（許可リストは 2803 本の本番 run から作った。`function_call`・`custom_tool_call`・`Extension`（hosted tool、violation 1191）・知らない記録はすべて人に回す）
+   - 24 時間で自動解除が 2 回未満（それ以上は codex の応答が繰り返し止まっている。OpenAI 側か経路を疑う。開けても 270 秒止まってまた latch するだけ）
+
+   そろえば、違反を解除し（理由は `auto-heal (lexora.tools.codex_autoheal): ...` で始まる）、`verify_codex` と同じ検査を通し、status が `null` に戻ったことを確かめます。
+3. **それ以外は何も外しません。** 本物のツールの使用、再起動の巻き添え（11 の `codex_restore` の担当）、クラッシュの残り、verification・データ設定・quota は、すべてそのまま閉じておきます。
+
+### 知らせ方
+
+- **ボード**（magickit `/dashboard/decisions` の「停止」欄、`PUT /v1/stops/<host>.lexora`）: 5 分ごとに丸ごと置き換えます。開いていれば空、閉じていれば `lexora:naysayer` の行が 1 つ出て、理由と「人がやること」が書かれます。`quota_hold` / `failure_hold` は「待てば戻る」（次: なし）。**20 分報告が無いと赤い帯**が出ます（timer かホストが止まっている）。
+- **Discord**（サービスの `LEXORA_FALLBACK_WEBHOOK_URL`）: 自動で直したときに 1 回。人が要る停止は、同じ停止が 10 分続いたときに 1 回だけ（deploy や、人が 3 の手順の途中で通る状態で鳴らないように）。待てば戻る停止は送りません。webhook の URL は urllib で送り、ログに出しません。
+- 状態ファイル: `data/codex_autoheal.json`（直前の停止の key、最初に見た時刻、Discord に送った key）。消しても困りません（次の停止で 1 回余分に鳴るだけ）。
+
+### 導入（一度だけ。Lexora を動かしているアカウントで）
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd-user/lexora-codex-autoheal.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now lexora-codex-autoheal.timer
+```
+
+- user unit が再起動後も動くには、そのアカウントの linger が要ります（`loginctl show-user $USER -p Linger` が `yes`）。
+- unit は stable path（`%h/services/spirrow/spirrow-lexora`）のスクリプトを呼ぶので、deploy のたびに入れ直す必要はありません。unit ファイル自体を変えたときだけ、コピーと `daemon-reload` をやり直します。
+
+### 手で確かめるとき・止めるとき
+
+```sh
+scripts/codex_autoheal.sh --dry-run          # 読むだけ。何も書かない
+journalctl --user -u lexora-codex-autoheal -n 20
+systemctl --user stop lexora-codex-autoheal.timer    # 3 の手順で人が調べている間など
 ```
