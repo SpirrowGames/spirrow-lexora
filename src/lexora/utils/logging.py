@@ -68,6 +68,31 @@ def setup_logging(
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
 
+    quiet_http_client_loggers()
+
+
+#: Loggers of the HTTP client library whose INFO records carry full request URLs.
+HTTP_CLIENT_LOGGERS = ("httpx", "httpcore")
+
+
+def quiet_http_client_loggers() -> None:
+    """Keep httpx / httpcore below WARNING out of the logs, whatever the app level.
+
+    httpx logs every request at INFO as ``HTTP Request: POST <full URL> ...``.
+    Some of those URLs are credentials: the Discord webhook of the codex
+    fallback notices (``LEXORA_FALLBACK_WEBHOOK_URL``) was written to the
+    journal, and from there to syslog, on every notice (found 2026-12-01).
+    The request lines also add nothing this service does not log itself:
+    each backend call has its own structured event (``chat_completion_success``,
+    ``anthropic_upstream_response``, ...), and the vLLM health probe alone wrote
+    three lines every two minutes into a journal that holds about two days.
+
+    Not lowered with ``level=DEBUG`` either: httpx's DEBUG records carry the
+    same URLs. To see them while debugging, raise these loggers on purpose.
+    """
+    for name in HTTP_CLIENT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
     """Get a structured logger instance.
