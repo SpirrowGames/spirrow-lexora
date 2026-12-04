@@ -1,6 +1,6 @@
 """A-15-2b: the data-controls record that keeps codex closed unless a human
-checked the ChatGPT account's training setting less than 30 days ago
-(T-naysayer-codex-backend msg-535), hot-reloaded, with a stateful daily
+checked the ChatGPT account's training setting less than DATA_CONTROLS_TTL
+(365 days; 30 until 2026-12-04) ago (T-naysayer-codex-backend msg-535), hot-reloaded, with a stateful daily
 pre-expiry notice (kept by the human's decision after msg-536)."""
 
 from __future__ import annotations
@@ -141,10 +141,10 @@ class TestHotReload:
 
     def test_same_size_rewrite_is_seen(self, tmp_path: Path) -> None:
         """Only one digit changes: the size is equal, the rename changes the inode."""
-        clock = _clock(datetime(2026, 10, 15, tzinfo=timezone.utc))
+        clock = _clock(T0 + DATA_CONTROLS_TTL + timedelta(days=14))
         dc, path = _dc(tmp_path, clock, verified_at="2026-09-01T03:00:00Z")
         assert dc.state().detail == "expired"
-        _write(path, "2026-10-01T03:00:00Z")
+        _write(path, (clock.now - timedelta(days=14)).strftime("%Y-%m-%dT03:00:00Z"))
         assert dc.state().valid
 
     def test_unchanged_file_is_not_reread(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
