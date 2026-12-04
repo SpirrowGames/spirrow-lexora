@@ -47,7 +47,7 @@ from lexora.backends.codex import (
     CodexUsage,
 )
 from lexora.backends.codex import CodexRun
-from lexora.backends.codex_data_controls import DataControls
+from lexora.backends.codex_data_controls import DATA_CONTROLS_TTL, DataControls
 from lexora.backends import codex_verification
 from lexora.backends.codex_verification import ClearViolationError, CodexStateStore
 from lexora.backends.factory import create_backend
@@ -1463,7 +1463,7 @@ class TestGateRecheckAfterSlot:
         backend = make_backend(tmp_path)
         record_pass(backend)
         task = await self._queued(backend)
-        old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+        old = (datetime.now(timezone.utc) - DATA_CONTROLS_TTL - timedelta(days=10)).isoformat()
         (tmp_path / "codex_data_controls.yaml").write_text(f'data_controls_verified_at: "{old}"\n', encoding="utf-8")
         backend._semaphore.release()
         with pytest.raises(CodexNotVerifiedError) as exc:

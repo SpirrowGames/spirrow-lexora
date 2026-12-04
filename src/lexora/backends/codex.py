@@ -32,7 +32,7 @@ Safety structure, in the order a request meets it:
    THEN ``verify_codex`` must pass again (msg-317).
 5. **Data controls (A-15-2b, msg-535)** -- ``codex_availability`` also
    closes (``data_controls_unverified``) unless a human recorded, less
-   than 30 days ago, that the ChatGPT account does not train on our
+   than ``DATA_CONTROLS_TTL`` (365 days) ago, that the ChatGPT account does not train on our
    prompts (``codex_data_controls.py``). No record = closed.
 6. **Unverifiable runs (D-1d, msg-394/396)** -- a run whose ``--json``
    stream was cut short cannot show that no tool ran, so it latches too:
