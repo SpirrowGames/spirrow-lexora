@@ -91,7 +91,7 @@ in ``CodexBackend`` and apply to both modes alike (msg-681).
 
 **Data controls (A-15-2b, msg-535).** Codex closes with
 ``reason=data_controls_unverified`` when the human check of the ChatGPT
-account's data controls is missing or older than 30 days
+account's data controls is missing or older than ``DATA_CONTROLS_TTL`` (365 days)
 (``codex_data_controls.py``); that is an ordinary fallback, so it gets the
 STARTED / CONTINUING / ENDED notices above, and those notices then also
 carry ``runbook=deploy/RUNBOOK.md#8``. Before that, from 7 days ahead of

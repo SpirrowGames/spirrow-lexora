@@ -54,7 +54,7 @@
 | `tool_use_violation` / `run_unfinished` | latch 中 | 下の 3 |
 | `schema_outdated` | state DB が古い schema | 下の 4 |
 | `state_unreadable` / `state_unwritable` | state DB が読めない・書けない | ディスクと権限を確かめ、Lexora を再起動 |
-| `data_controls_unverified` | ChatGPT アカウントのデータ設定（学習に使わない設定）を人が確かめた記録が無い・読めない・30 日を過ぎた | 下の 8 |
+| `data_controls_unverified` | ChatGPT アカウントのデータ設定（学習に使わない設定）を人が確かめた記録が無い・読めない・365 日を過ぎた | 下の 8 |
 
 ## 3. latch の解除（`tool_use_violation` / `run_unfinished`）
 
@@ -168,7 +168,7 @@
 
 ## 8. データ設定の確認と記録（`data_controls_unverified`、msg-535 A-15-2b）
 
-codex はサブスクの login で動くため、「OpenAI が私たちのプロンプトを学習に使わない」ことは API 鍵の性質ではなく、ChatGPT アカウントの設定です。そこで、人が設定を確かめた日時を記録し、**記録から 30 日を過ぎると codex を止めます**（fail-closed）。記録が無い・読めない・形式が違う・未来の日時のときも止まります。止まっている間は Gemini にフォールバックし、通知は `reason=data_controls_unverified runbook=deploy/RUNBOOK.md#8` で届きます。
+codex はサブスクの login で動くため、「OpenAI が私たちのプロンプトを学習に使わない」ことは API 鍵の性質ではなく、ChatGPT アカウントの設定です。そこで、人が設定を確かめた日時を記録し、**記録から 365 日（1 年）を過ぎると codex を止めます**（fail-closed。2026-12-04 までは 30 日でした。下の「期間を 1 年にした理由」）。記録が無い・読めない・形式が違う・未来の日時のときも止まります。止まっている間は Gemini にフォールバックし、通知は `reason=data_controls_unverified runbook=deploy/RUNBOOK.md#8` で届きます。
 
 ### 記録の場所と形式
 
@@ -179,7 +179,7 @@ codex はサブスクの login で動くため、「OpenAI が私たちのプロ
   data_controls_verified_at: "2026-09-29T01:00:00Z"
   ```
 
-### 手順（30 日ごと、および再ログインのたび）
+### 手順（1 年ごと、および再ログインのたび）
 
 1. ChatGPT に codex と同じアカウントでログインし、データの設定で「モデルの改善に使う」がオフであることを確かめます。
 2. 確かめた時刻を書きます。書きかけのファイルを読まれないよう、別名で書いてから置き換えます。
@@ -206,8 +206,15 @@ codex はサブスクの login で動くため、「OpenAI が私たちのプロ
 - **`codex_only` の今は、期限が切れると naysayer は止まります**（Gemini に回らず、502 で断られる）。deploy でも直りません（下の 11 の `post_restart.sh` は `codex_disabled_reason` が `null` でなければ exit 5 で終わるだけです）。
 - したがって、**期限の前に**上の手順で確かめ直し、記録を書き直します。
   - 7 日前から届く `data controls EXPIRING` の予告を受けたら、その日のうちに行います。予告は `LEXORA_FALLBACK_WEBHOOK_URL` が設定されていないと届きません（上の 6）。
-  - 期限の日時は、記録の `data_controls_verified_at` に 30 日を足したものです。予告とログの `codex_data_controls_reloaded` に `expires_at` として出ます。
+  - 期限の日時は、記録の `data_controls_verified_at` に 365 日を足したものです。予告とログの `codex_data_controls_reloaded` に `expires_at` として出ます。
 - 期限が切れてしまったときも、手順は同じです（上の「手順」の 1〜3。再起動は要りません）。
+
+### 期間を 1 年にした理由（2026-12-04、Takahito 判断）
+
+- 2026-12-04 08:49Z に、30 日の記録がもう一度期限切れになりました。予告は 11-27 から毎日届き、autoheal も 08:54Z に `needs_human` を出していましたが、更新は 11:02Z になりました（この間 naysayer の呼び出しは無く、502 は出ていません）。
+- naysayer に送っている内容には、学習に使われて困るものがありません。月 1 回の確認で得られるものより、確認が遅れたときに naysayer が止まる損のほうが大きいため、期間を 1 年（`DATA_CONTROLS_TTL = 365 日`）にしました。
+- 変えていないこと: 再ログインのたびに確かめ直すこと、記録が無い・読めない・期限切れなら止まること（fail-closed）、期間を設定ファイルからは変えられないこと（コードの定数）、7 日前からの予告。
+- 2026-12-04 11:02Z の記録はこの変更の deploy 後、そのまま 2027-12-04 11:02Z まで有効になります（期限は読むたびに `verified_at + DATA_CONTROLS_TTL` で計算するため、書き直しは要りません）。
 
 ## 9. codex を primary にした切替の記録（2026-10-13〜11-04、fallback mode。msg-953 / msg-974 / msg-975 / msg-976）
 
@@ -238,7 +245,7 @@ codex はサブスクの login で動くため、「OpenAI が私たちのプロ
   ```
 
   - `auth.json` はパスワードと同じ扱いです（リポジトリ・ログ・チャットに出さない）。
-- **H-3**（上の 8）: データ設定を確かめ、`data/codex_data_controls.yaml` に記録します。**30 日で期限が切れる記録です。** 切替の後に更新が間に合わず、2026-11-01〜11-04 に codex が `data_controls_unverified` で止まりました（上の 8 の「再発防止」）。
+- **H-3**（上の 8）: データ設定を確かめ、`data/codex_data_controls.yaml` に記録します。**当時は 30 日で期限が切れる記録でした**（2026-12-04 から 365 日。上の 8）。切替の後に更新が間に合わず、2026-11-01〜11-04 に codex が `data_controls_unverified` で止まりました（上の 8 の「再発防止」）。
 - **H-4′**（下の 10）: リリースのコードの**新しいチェックアウト**から `python -m lexora.tools.codex_catalog` を撃ち、`codex_home` にカタログを置いておきます（`--check` で exit 0 になること）。
   - deploy の**前**に書きます。deploy の後で書き直すと、C-2′ で取る `pass` の hash とずれます。
   - 再起動は要りません。カタログの sha256 は `config_hash()` を呼ぶたびにファイルから計算し直しており、起動時にキャッシュしていません（`backends/codex.py` の `model_catalog_digest`）。

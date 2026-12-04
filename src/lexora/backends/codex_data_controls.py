@@ -44,7 +44,11 @@ from lexora.utils.logging import get_logger
 logger = get_logger(__name__)
 
 #: How long one human check of the account's data controls stays valid.
-DATA_CONTROLS_TTL = timedelta(days=30)
+#: 30 days until 2026-12-04; lengthened to a year by the human's decision
+#: (nothing we send would hurt if it were trained on, so a monthly re-check
+#: only bought outages: 2026-11-01..04 and 2026-12-04). Re-login still
+#: needs a fresh check (RUNBOOK section 8).
+DATA_CONTROLS_TTL = timedelta(days=365)
 #: How long before expiry the daily warning starts (msg-535).
 DATA_CONTROLS_WARN_BEFORE = timedelta(days=7)
 #: A recorded time this far ahead of the clock is refused (a typo such as
