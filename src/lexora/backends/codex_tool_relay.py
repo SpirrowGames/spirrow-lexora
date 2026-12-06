@@ -398,3 +398,21 @@ def build_relay_prompt(
             text = "" if content is None else str(content)
         sections.append(f"[{role}]\n{text}")
     return "\n\n".join(sections)
+
+
+def is_relay_request(request: Mapping[str, Any]) -> bool:
+    """True when ``request`` carries tools or tool blocks, i.e. it is not a
+    plain-text request. With the relay flag off such a request still goes to
+    ``request_to_prompt``, which refuses it as before."""
+    if request.get("tools"):
+        return True
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, Mapping) and block.get("type") in ("tool_use", "tool_result"):
+                    return True
+    return False
