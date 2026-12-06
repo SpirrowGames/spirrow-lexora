@@ -276,3 +276,125 @@ def render_instructions(nonce: str) -> str:
         '"kind":"final","text":"<your full answer>"}\n'
         "Request at most one tool per turn. Do not use any other tool."
     )
+
+
+# --------------------------------------------------------------------------
+# History -> prompt (check 4: redaction before anything reaches codex)
+# --------------------------------------------------------------------------
+
+
+def _definition_name(definition: Any) -> Any:
+    if not isinstance(definition, Mapping):
+        return None
+    if isinstance(definition.get("function"), Mapping):  # OpenAI shape
+        return definition["function"].get("name")
+    return definition.get("name")  # Anthropic shape
+
+
+def check_tool_definitions(request: Mapping[str, Any]) -> None:
+    """``tools`` may name only the relay tools; ``functions`` /
+    ``function_call`` are refused, and ``tool_choice`` is ignored by the
+    relay and so refused rather than silently dropped."""
+    for key in ("functions", "function_call", "tool_choice"):
+        if request.get(key):
+            raise ToolEnvelopeInvalid(f"'{key}' is not accepted on the relay path")
+    tools = request.get("tools")
+    if tools is None:
+        return
+    if not isinstance(tools, list):
+        raise ToolEnvelopeInvalid("'tools' is not a list")
+    for definition in tools:
+        if _definition_name(definition) not in TOOL_SCHEMAS:
+            raise ToolEnvelopeInvalid("'tools' names a tool outside the relay set")
+
+
+def _blocks(message: Mapping[str, Any]) -> list[Any]:
+    content = message.get("content")
+    return content if isinstance(content, list) else []
+
+
+def check_history(messages: Sequence[Mapping[str, Any]]) -> None:
+    """Every ``tool_use`` in the history must name a relay tool and carry
+    schema-valid input; OpenAI ``tool_calls`` / ``tool`` role messages are
+    refused (the relay speaks the Anthropic block shape only). Runs on the
+    request as received, BEFORE redaction, so an undeclared key -- which
+    may itself be a secret -- is refused rather than rewritten and sent."""
+    for message in messages:
+        if not isinstance(message, Mapping):
+            raise ToolEnvelopeInvalid("each message must be an object")
+        if message.get("role") == "tool" or message.get("tool_calls") or message.get("function_call"):
+            raise ToolEnvelopeInvalid("OpenAI tool messages are not accepted on the relay path")
+        for block in _blocks(message):
+            if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                if message.get("role") != "assistant":
+                    raise ToolEnvelopeInvalid("tool_use outside an assistant message")
+                validate_tool_input(block.get("name"), block.get("input"))
+
+
+def _render_block(block: Any) -> str:
+    if isinstance(block, str):
+        return block
+    if not isinstance(block, Mapping):
+        raise ToolEnvelopeInvalid("unsupported content part")
+    kind = block.get("type")
+    if kind == "text":
+        return str(block.get("text", ""))
+    if kind == "tool_use":
+        return "[tool_call " + str(block.get("name")) + "] " + json.dumps(block.get("input"), ensure_ascii=False, sort_keys=True)
+    if kind == "tool_result":
+        content = block.get("content")
+        if isinstance(content, list):
+            text = "\n".join(_render_block(c) for c in content)
+        else:
+            text = "" if content is None else str(content)
+        flag = " error" if block.get("is_error") else ""
+        return f"[tool_result{flag}]\n{text}"
+    raise ToolEnvelopeInvalid(f"unsupported content block '{kind}'")
+
+
+def build_relay_prompt(
+    request: Mapping[str, Any],
+    nonce: str,
+    issued_id: str | None,
+    *,
+    redact: Any = None,
+) -> str:
+    """The stdin prompt for one relay turn, built from a REDACTED copy.
+
+    Order: tool definitions, history schema and the ``tool_result`` id are
+    checked on the request as received (``ToolEnvelopeInvalid``); then a deep
+    copy is redacted with the ingress redactor (message text, ``tool_use``
+    input keys and values, ``tool_result`` content); only that copy is
+    rendered. If redaction raises anything, ``RedactionFailed`` propagates and
+    no prompt exists, so nothing can be sent. ``request`` itself is not
+    modified. ``redact`` is for tests (fault injection); it defaults to
+    ``lexora.ingress.gate.redact_request_full``.
+    """
+    import copy
+
+    from lexora.ingress.gate import RedactionFailed, redact_request_full
+
+    check_tool_definitions(request)
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ToolEnvelopeInvalid("relay requires a non-empty 'messages' list")
+    check_history(messages)
+    match_tool_result(issued_id, messages)
+    redacted = copy.deepcopy(dict(request))
+    redactor = redact if redact is not None else redact_request_full
+    try:
+        redactor(redacted)
+    except Exception as exc:  # fail closed: any scanner fault sends nothing
+        raise RedactionFailed(f"relay history redaction failed: {type(exc).__name__}") from exc
+    sections = [f"[system]\n{render_instructions(nonce)}"]
+    for message in redacted["messages"]:
+        role = message.get("role", "user")
+        if role not in ("system", "developer", "user", "assistant"):
+            raise ToolEnvelopeInvalid(f"relay refuses '{role}' messages")
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(_render_block(b) for b in content)
+        else:
+            text = "" if content is None else str(content)
+        sections.append(f"[{role}]\n{text}")
+    return "\n\n".join(sections)
