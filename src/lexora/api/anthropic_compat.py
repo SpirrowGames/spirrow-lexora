@@ -145,6 +145,28 @@ def extract_user_id(req: dict[str, Any]) -> str | None:
     return None
 
 
+def _tool_calls_to_blocks(tool_calls: Any) -> list[dict[str, Any]]:
+    """OpenAI ``tool_calls`` -> Anthropic ``tool_use`` blocks.
+
+    Added for the codex tool relay (S0, flag off by default); before it,
+    ``tool_calls`` from any backend were dropped here, which turned a tool
+    request into an empty text answer. A call whose arguments are not a JSON
+    object raises ``ValueError`` (pinned by ``tests/api/
+    test_anthropic_compat_tool_use.py::test_non_object_arguments_raise``).
+    """
+    if not tool_calls:
+        return []
+    blocks: list[dict[str, Any]] = []
+    for call in tool_calls:
+        function = call.get("function") or {}
+        arguments = function.get("arguments") or "{}"
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        if not isinstance(parsed, dict):
+            raise ValueError("tool call arguments must be a JSON object")
+        blocks.append({"type": "tool_use", "id": call.get("id"), "name": function.get("name"), "input": parsed})
+    return blocks
+
+
 def openai_to_anthropic_response(
     resp: dict[str, Any], model: str
 ) -> dict[str, Any]:
@@ -160,10 +182,12 @@ def openai_to_anthropic_response(
     choices = resp.get("choices", [])
     content_text = ""
     finish_reason = "stop"
+    tool_blocks: list[dict[str, Any]] = []
     if choices:
         message = choices[0].get("message", {})
         content_text = message.get("content") or ""
         finish_reason = choices[0].get("finish_reason") or "stop"
+        tool_blocks = _tool_calls_to_blocks(message.get("tool_calls"))
 
     stop_reason = _FINISH_TO_STOP_REASON.get(finish_reason, "end_turn")
 
@@ -180,7 +204,11 @@ def openai_to_anthropic_response(
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": content_text}],
+        "content": (
+            ([{"type": "text", "text": content_text}] if content_text else []) + tool_blocks
+            if tool_blocks
+            else [{"type": "text", "text": content_text}]
+        ),
         "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {

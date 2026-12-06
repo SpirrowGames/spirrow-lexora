@@ -206,6 +206,8 @@ def create_backend(name: str, settings: BackendSettings) -> Backend:
             models=settings.get_model_names(),
             timeout=settings.timeout,
             max_concurrency=codex.max_concurrency,
+            tool_relay=codex.tool_relay,
+            progress_silence_s=codex.progress_silence_s,
             data_controls=DataControls(codex.data_controls_file),
             name=name,
         )
