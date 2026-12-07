@@ -961,6 +961,10 @@ class ExecProgress:
     """How far ``_execute`` got; read by ``_run_gated`` on cancellation."""
 
     spawned: bool = False
+    #: Set once ``create_subprocess_exec`` has returned a process, i.e. a
+    #: process exists that may have read the prompt. ``spawned`` is set
+    #: just BEFORE the attempt, so a spawn that raises leaves this False.
+    process_started: bool = False
 
 
 #: How long an issued relay ``tool_use`` id stays answerable, and how many
@@ -1482,6 +1486,8 @@ class CodexBackend(Backend):
                     )
                 except OSError as exc:
                     raise CodexLaunchError(f"could not start codex exec: {exc}") from exc
+                if progress is not None:
+                    progress.process_started = True
                 try:
                     if self.progress_silence_s is not None:
                         # S0 check 3: no overall limit; progress or stop.
@@ -1812,14 +1818,20 @@ class CodexBackend(Backend):
         id is then RESERVED (removed from ``_relay_issued``, so a concurrent
         duplicate is refused as unknown) for the run; if the run fails
         before codex is spawned -- slot timeout, cancellation while queued,
-        the gate re-check, a launch failure -- the id is put back and the
-        same continuation can be retried. Once codex has been spawned the id
-        is consumed whatever the outcome. Pinned in
+        the gate re-check, a failed spawn -- the id is put back and the
+        same continuation can be retried. "Before the spawn" means no
+        process was created (``ExecProgress.process_started`` is False): a
+        ``CodexLaunchError`` classified from a sandbox's stderr comes from a
+        process that was fed the prompt, so it spends the id (S0-PR-b, the
+        open point of the PR-gate APPROVE on lexora#135). Once a process
+        exists the id is consumed whatever the outcome. Pinned in
         ``tests/backends/test_codex_relay_backend.py::test_continuation_id_restored_after_slot_timeout``,
         ``::test_continuation_id_restored_after_cancel_while_queued``,
         ``::test_continuation_id_not_consumed_by_validation_error``,
         ``::test_concurrent_duplicate_continuation_refused`` and
-        ``::test_continuation_id_consumed_once_codex_ran``."""
+        ``::test_continuation_id_consumed_once_codex_ran``,
+        ``::test_continuation_id_restored_after_spawn_failure`` and
+        ``::test_continuation_id_spent_by_sandbox_launch_failure``."""
         issued = self._check_issued_id(request)
         allowed = declared_tools(request)
         nonce = new_nonce()
@@ -1837,9 +1849,7 @@ class CodexBackend(Backend):
                 progress=progress,
             )
         except BaseException as exc:
-            if issued is not None and reserved_at is not None and (
-                not progress.spawned or isinstance(exc, CodexLaunchError)
-            ):
+            if issued is not None and reserved_at is not None and not progress.process_started:
                 self._relay_issued[issued] = reserved_at
             raise
         parsed = parse_envelope(text, nonce, allowed=allowed)

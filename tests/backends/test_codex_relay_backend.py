@@ -299,3 +299,52 @@ async def test_call_outside_declared_subset_refused(tmp_path: Path) -> None:
     assert backend._relay_issued == {}
     prompt = json.loads((tmp_path / "codex-home" / "prompts.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert "- grep" in prompt and "- read_file" not in prompt and "- list" not in prompt
+
+
+# ---- launch failures (S0-PR-b; open point of the PR-gate APPROVE on #135) --
+
+
+async def test_continuation_id_restored_after_spawn_failure(tmp_path: Path) -> None:
+    """The spawn itself raises (no executable): no process exists, so no
+    process can have read the continuation, and the id goes back."""
+    import asyncio
+
+    from lexora.backends.codex import CodexLaunchError
+
+    backend = make(tmp_path, "relay:2")
+    call = await _issue(backend)
+    created: list[Any] = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        proc = await real(*args, **kwargs)
+        created.append(proc)
+        return proc
+
+    backend_mod = sys.modules["lexora.backends.codex"]
+    good_wrap = backend._wrap
+    backend._wrap = lambda inner, workdir: [str(tmp_path / "no-such-codex"), *inner[1:]]  # type: ignore[method-assign]
+    backend_mod.asyncio.create_subprocess_exec = spy  # type: ignore[attr-defined]
+    try:
+        with pytest.raises(CodexLaunchError):
+            await backend.chat_completions(_continuation(call))
+    finally:
+        backend_mod.asyncio.create_subprocess_exec = real  # type: ignore[attr-defined]
+        backend._wrap = good_wrap  # type: ignore[method-assign]
+    assert created == []  # no process was created
+    assert call["id"] in backend._relay_issued
+    resp = await backend.chat_completions(_continuation(call))
+    assert resp["choices"][0]["finish_reason"] == "tool_calls"
+
+
+async def test_continuation_id_spent_by_sandbox_launch_failure(tmp_path: Path) -> None:
+    """A sandbox that fails to start is classified from the stderr of a
+    process that was fed the prompt: the id is spent, not restored."""
+    from lexora.backends.codex import CodexError
+
+    backend = make(tmp_path, "relay:2")
+    call = await _issue(backend)
+    backend._scenario = "relay_bwrap_fail"  # type: ignore[attr-defined]
+    with pytest.raises(CodexError):
+        await backend.chat_completions(_continuation(call))
+    assert call["id"] not in backend._relay_issued
