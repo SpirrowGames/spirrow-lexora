@@ -14,6 +14,8 @@ the ``[tool_result`` sections already in the history, and answers:
 * ``relay_stall`` -- one event, then stays alive and silent.
 * ``relay_repeat`` -- the same event forever.
 * ``relay_slow``  -- new reasoning events every 0.2s for ~2.5s, then final.
+* ``relay_bwrap_fail`` -- a sandbox that fails to start: a ``bwrap:`` line
+                     on stderr, exit 1, no event (the process existed).
 """
 
 from __future__ import annotations
@@ -34,6 +36,10 @@ def emit(event: dict) -> None:
 def main() -> int:
     scenario = sys.argv[1]
     argv = sys.argv[2:]
+    if scenario == "relay_bwrap_fail":
+        sys.stdin.read()
+        print("bwrap: setting up uid map: Permission denied", file=sys.stderr)
+        return 1
     last_message = argv[argv.index("--output-last-message") + 1] if "--output-last-message" in argv else None
     prompt = sys.stdin.read()
     home = Path(os.environ["CODEX_HOME"])
