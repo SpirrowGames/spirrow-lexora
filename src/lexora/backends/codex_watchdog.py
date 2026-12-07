@@ -19,8 +19,9 @@ What counts as progress (design v2, verbatim intent):
 
 This module only reads. It does not kill the process: the caller's existing
 ``except BaseException`` path (``codex._kill_and_reap``) does that when
-``CodexNoProgress`` propagates. It is not wired into ``CodexBackend`` yet;
-that wiring sits behind a flag that defaults to off.
+``CodexNoProgress`` propagates. ``CodexBackend._execute`` uses it only when
+``progress_silence_s`` is set (``CodexSettings.progress_silence_s``, unset by
+default); otherwise the old ``communicate()`` path runs.
 
 Whether codex 0.160.0 emits progress at bounded intervals during long
 reasoning is NOT established by this module or its tests (they use a fake

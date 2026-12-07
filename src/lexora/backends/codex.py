@@ -76,6 +76,7 @@ from lexora.backends.codex_tool_relay import (
     FinalAnswer,
     ToolEnvelopeInvalid,
     build_relay_prompt,
+    declared_tools,
     is_relay_request,
     new_nonce,
     new_tool_use_id,
@@ -1584,6 +1585,7 @@ class CodexBackend(Backend):
         *,
         timeout: float | None = None,
         slot_wait_s: float | None = None,
+        progress: ExecProgress | None = None,
     ) -> tuple[str, CodexUsage]:
         """The production path: gate -> ``_execute`` -> D-1c/D-1d latch -> classify.
 
@@ -1624,6 +1626,10 @@ class CodexBackend(Backend):
         failure before the spawn (the run is finished, never latched) with
         the same ``CodexNotVerifiedError`` the entry check raises. Quota and
         failure holds are not re-read: they are about capacity, not safety.
+
+        ``progress``: an ``ExecProgress`` the caller can read after an
+        exception to learn whether the spawn was attempted (the relay uses
+        it to give an unconsumed ``tool_use`` id back).
         """
         availability = availability if availability is not None else await self.codex_availability()
         if availability.error is not None:
@@ -1638,7 +1644,7 @@ class CodexBackend(Backend):
             ) from exc
         self._in_flight.add(run_seq)
         try:
-            progress = ExecProgress()
+            progress = progress if progress is not None else ExecProgress()
             run: CodexRun | None = None
             latch: list[str] | None
             pending: BaseException | None
@@ -1751,11 +1757,13 @@ class CodexBackend(Backend):
 
     # ---- S0 tool relay (flag ``tool_relay``) ---------------------------
 
-    def _consume_issued_id(self, request: Mapping[str, Any]) -> str | None:
+    def _check_issued_id(self, request: Mapping[str, Any]) -> str | None:
         """The ``tool_use_id`` the request answers, checked against the ids
-        this process issued (one-shot). ``None`` when the request answers
-        none. Raises ``ToolEnvelopeInvalid`` for an id never issued here,
-        already used, or older than ``RELAY_ID_TTL_S``."""
+        this process issued and has not handed to a run. ``None`` when the
+        request answers none. Raises ``ToolEnvelopeInvalid`` for an id never
+        issued here, already used, reserved by a continuation in progress,
+        or older than ``RELAY_ID_TTL_S``. Reads only: ``_relay_turn``
+        reserves and consumes."""
         now = time.monotonic()
         for tid, issued in list(self._relay_issued.items()):
             if now - issued > RELAY_ID_TTL_S:
@@ -1782,7 +1790,6 @@ class CodexBackend(Backend):
         ]
         if not prior or prior[-1] != ids[0]:
             raise ToolEnvelopeInvalid("tool_result does not answer the latest tool_use")
-        del self._relay_issued[ids[0]]
         return ids[0]
 
     async def _relay_turn(
@@ -1798,15 +1805,44 @@ class CodexBackend(Backend):
         ``tool_calls`` entry). Codex itself runs no tool; ``classify_events``
         is unchanged. Every contract break raises ``ToolEnvelopeInvalid``
         before codex runs (request side) or instead of an answer (envelope
-        side); pinned in ``tests/backends/test_codex_relay_backend.py``."""
-        issued = self._consume_issued_id(request)
+        side); pinned in ``tests/backends/test_codex_relay_backend.py``.
+
+        The answered id's lifecycle (PR-gate lexora#135 round 1, obj 1):
+        the request is validated in full first, without touching the id; the
+        id is then RESERVED (removed from ``_relay_issued``, so a concurrent
+        duplicate is refused as unknown) for the run; if the run fails
+        before codex is spawned -- slot timeout, cancellation while queued,
+        the gate re-check, a launch failure -- the id is put back and the
+        same continuation can be retried. Once codex has been spawned the id
+        is consumed whatever the outcome. Pinned in
+        ``tests/backends/test_codex_relay_backend.py::test_continuation_id_restored_after_slot_timeout``,
+        ``::test_continuation_id_restored_after_cancel_while_queued``,
+        ``::test_continuation_id_not_consumed_by_validation_error``,
+        ``::test_concurrent_duplicate_continuation_refused`` and
+        ``::test_continuation_id_consumed_once_codex_ran``."""
+        issued = self._check_issued_id(request)
+        allowed = declared_tools(request)
         nonce = new_nonce()
         prompt = build_relay_prompt(request, nonce, issued)
         requested = request.get("model")
-        text, usage = await self._run_gated(
-            prompt, self.resolve_model(requested), availability, timeout=timeout, slot_wait_s=slot_wait_s
-        )
-        parsed = parse_envelope(text, nonce)
+        reserved_at = self._relay_issued.pop(issued) if issued is not None else None
+        progress = ExecProgress()
+        try:
+            text, usage = await self._run_gated(
+                prompt,
+                self.resolve_model(requested),
+                availability,
+                timeout=timeout,
+                slot_wait_s=slot_wait_s,
+                progress=progress,
+            )
+        except BaseException as exc:
+            if issued is not None and reserved_at is not None and (
+                not progress.spawned or isinstance(exc, CodexLaunchError)
+            ):
+                self._relay_issued[issued] = reserved_at
+            raise
+        parsed = parse_envelope(text, nonce, allowed=allowed)
         response = self._response("", requested or self.resolve_model(None), usage)
         choice = response["choices"][0]
         if isinstance(parsed, FinalAnswer):

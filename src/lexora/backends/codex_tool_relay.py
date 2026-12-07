@@ -9,9 +9,9 @@ JSON *envelope*, Lexora turns a ``tool_call`` envelope into an Anthropic
 runs a tool, so ``classify_events`` stays as strict as before.
 
 This module is the pure half of that contract: the argument schemas, the
-envelope parser, and the ``tool_use`` id bookkeeping. It performs no I/O and
-is not wired into any request path yet; the wiring sits behind a flag that
-defaults to off (S0 stage 1, §3).
+envelope parser, and the ``tool_use`` id bookkeeping. It performs no I/O.
+``CodexBackend`` calls it only when its ``tool_relay`` flag is set
+(``CodexSettings.tool_relay``, default off; S0 stage 1, §3).
 
 Every refusal here raises :class:`ToolEnvelopeInvalid` (reason
 ``tool_envelope_invalid``); nothing is converted or executed on a refusal.
@@ -24,7 +24,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -181,7 +181,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return seen
 
 
-def parse_envelope(last_message: str | None, nonce: str) -> ToolCall | FinalAnswer:
+def parse_envelope(last_message: str | None, nonce: str, *, allowed: Collection[str]) -> ToolCall | FinalAnswer:
     """Parse the model's whole last message as exactly one envelope.
 
     The message, stripped of surrounding whitespace, must be one JSON object
@@ -189,8 +189,10 @@ def parse_envelope(last_message: str | None, nonce: str) -> ToolCall | FinalAnsw
     match. Refused (``ToolEnvelopeInvalid``): an empty message, a message
     that is not JSON or is truncated, a non-object (a list of requests
     included), a duplicate key, a wrong version, a nonce mismatch, an unknown
-    ``kind``, an undeclared or missing envelope key, and any tool argument
-    ``validate_tool_input`` refuses.
+    ``kind``, an undeclared or missing envelope key, a tool name outside
+    ``allowed`` (the tools THIS request declared, see ``declared_tools``),
+    and any tool argument ``validate_tool_input`` refuses. ``allowed`` has
+    no default, so no caller falls back to the global set by omission.
     """
     if last_message is None or not last_message.strip():
         raise ToolEnvelopeInvalid("empty last message")
@@ -220,6 +222,8 @@ def parse_envelope(last_message: str | None, nonce: str) -> ToolCall | FinalAnsw
     if kind == "tool_call":
         if set(obj) != _ENVELOPE_KEYS_TOOL_CALL:
             raise ToolEnvelopeInvalid("tool_call envelope keys do not match the contract")
+        if not isinstance(obj["name"], str) or obj["name"] not in allowed:
+            raise ToolEnvelopeInvalid("tool_call names a tool this request did not declare")
         return ToolCall(obj["name"], validate_tool_input(obj["name"], obj["input"]))
     raise ToolEnvelopeInvalid("unknown envelope kind")
 
@@ -254,27 +258,37 @@ def to_tool_use_block(call: ToolCall, tool_use_id: str) -> dict[str, Any]:
     return {"type": "tool_use", "id": tool_use_id, "name": call.name, "input": dict(call.input)}
 
 
-def render_instructions(nonce: str) -> str:
+def render_instructions(nonce: str, allowed: Collection[str]) -> str:
     """The instruction text that tells the model the envelope contract.
 
-    Only the three relay tools are described; the nonce is given here and
-    nowhere else.
+    Only the relay tools in ``allowed`` (the request's declared subset, see
+    ``declared_tools``) are described; with none, only the ``final`` form is
+    offered. The nonce is given here and nowhere else.
     """
-    tools = "\n".join(
-        f"- {name}: input keys "
-        + ", ".join(f"{k}{'' if f.required else '?'} ({f.kind.__name__})" for k, f in schema.items())
-        for name, schema in TOOL_SCHEMAS.items()
-    )
-    return (
-        "You may read the repository under review through three read-only tools.\n"
-        f"{tools}\n"
+    framing = (
         "End EVERY turn with exactly one JSON object as your whole final message, "
         "with no text before or after it.\n"
-        f'To call one tool: {{"lexora_envelope":"{ENVELOPE_VERSION}","nonce":"{nonce}",'
-        '"kind":"tool_call","name":"<tool>","input":{...}}\n'
+    )
+    final = (
         f'To give your answer: {{"lexora_envelope":"{ENVELOPE_VERSION}","nonce":"{nonce}",'
         '"kind":"final","text":"<your full answer>"}\n'
-        "Request at most one tool per turn. Do not use any other tool."
+    )
+    names = [name for name in TOOL_SCHEMAS if name in allowed]
+    if not names:
+        return "No tools are available on this turn.\n" + framing + final + "Do not call any tool."
+    tools = "\n".join(
+        f"- {name}: input keys "
+        + ", ".join(f"{k}{'' if f.required else '?'} ({f.kind.__name__})" for k, f in TOOL_SCHEMAS[name].items())
+        for name in names
+    )
+    return (
+        f"You may read the repository under review through these read-only tools: {', '.join(names)}.\n"
+        f"{tools}\n"
+        + framing
+        + f'To call one tool: {{"lexora_envelope":"{ENVELOPE_VERSION}","nonce":"{nonce}",'
+        '"kind":"tool_call","name":"<tool>","input":{...}}\n'
+        + final
+        + "Request at most one tool per turn. Do not use any other tool."
     )
 
 
@@ -306,6 +320,15 @@ def check_tool_definitions(request: Mapping[str, Any]) -> None:
     for definition in tools:
         if _definition_name(definition) not in TOOL_SCHEMAS:
             raise ToolEnvelopeInvalid("'tools' names a tool outside the relay set")
+
+
+def declared_tools(request: Mapping[str, Any]) -> frozenset[str]:
+    """The relay tools THIS request declared in ``tools`` (checked by
+    ``check_tool_definitions`` first). The prompt advertises only these and
+    the backend passes them to ``parse_envelope`` as ``allowed``, so it never
+    answers with a call the caller cannot execute."""
+    check_tool_definitions(request)
+    return frozenset(_definition_name(d) for d in request.get("tools") or [])
 
 
 def _blocks(message: Mapping[str, Any]) -> list[Any]:
@@ -386,7 +409,7 @@ def build_relay_prompt(
         redactor(redacted)
     except Exception as exc:  # fail closed: any scanner fault sends nothing
         raise RedactionFailed(f"relay history redaction failed: {type(exc).__name__}") from exc
-    sections = [f"[system]\n{render_instructions(nonce)}"]
+    sections = [f"[system]\n{render_instructions(nonce, declared_tools(request))}"]
     for message in redacted["messages"]:
         role = message.get("role", "user")
         if role not in ("system", "developer", "user", "assistant"):

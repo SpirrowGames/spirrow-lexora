@@ -22,6 +22,7 @@ from lexora.backends.codex_tool_relay import (
 )
 
 NONCE = "n0nce-abc"
+ALL = frozenset({"read_file", "grep", "list"})
 
 
 def _env(**kw: Any) -> str:
@@ -43,13 +44,13 @@ def _env(**kw: Any) -> str:
     ],
 )
 def test_tool_call_accepted(name: str, inp: dict[str, Any]) -> None:
-    got = parse_envelope("  \n" + _env(kind="tool_call", name=name, input=inp) + "\n", NONCE)
+    got = parse_envelope("  \n" + _env(kind="tool_call", name=name, input=inp) + "\n", NONCE, allowed=ALL)
     assert got == ToolCall(name, inp)
 
 
 def test_final_text_quoting_a_tool_call_stays_text() -> None:
     quoted = json.dumps({"name": "read_file", "input": {"path": "/etc/passwd"}})
-    got = parse_envelope(_env(kind="final", text=f"example: {quoted}"), NONCE)
+    got = parse_envelope(_env(kind="final", text=f"example: {quoted}"), NONCE, allowed=ALL)
     assert isinstance(got, FinalAnswer)
     assert quoted in got.text
 
@@ -83,7 +84,7 @@ def test_final_text_quoting_a_tool_call_stays_text() -> None:
 )
 def test_envelope_refused(message: str | None) -> None:
     with pytest.raises(ToolEnvelopeInvalid) as exc:
-        parse_envelope(message, NONCE)
+        parse_envelope(message, NONCE, allowed=ALL)
     assert exc.value.reason == "tool_envelope_invalid"
 
 
@@ -114,7 +115,7 @@ def test_tool_input_refused(name: Any, inp: Any) -> None:
     with pytest.raises(ToolEnvelopeInvalid):
         validate_tool_input(name, inp)
     with pytest.raises(ToolEnvelopeInvalid):
-        parse_envelope(_env(kind="tool_call", name=name, input=inp), NONCE)
+        parse_envelope(_env(kind="tool_call", name=name, input=inp), NONCE, allowed=ALL)
 
 
 def test_undeclared_key_is_not_echoed() -> None:
@@ -179,8 +180,50 @@ def test_tool_use_block_shape() -> None:
 
 
 def test_instructions_carry_nonce_and_only_three_tools() -> None:
-    text = render_instructions(NONCE)
+    text = render_instructions(NONCE, ALL)
     assert NONCE in text
     for name in ("read_file", "grep", "list"):
         assert name in text
     assert "write_file" not in text
+
+
+# ---- declared subset (PR-gate lexora#135 round 1, obj 2) -----------------
+
+
+@pytest.mark.parametrize("name,inp", [("read_file", {"path": "a"}), ("list", {"path": "."})])
+def test_tool_outside_declared_subset_refused(name: str, inp: dict[str, Any]) -> None:
+    with pytest.raises(ToolEnvelopeInvalid, match="did not declare"):
+        parse_envelope(_env(kind="tool_call", name=name, input=inp), NONCE, allowed=frozenset({"grep"}))
+
+
+def test_tool_inside_declared_subset_accepted() -> None:
+    got = parse_envelope(
+        _env(kind="tool_call", name="grep", input={"pattern": "x"}), NONCE, allowed=frozenset({"grep"})
+    )
+    assert got == ToolCall("grep", {"pattern": "x"})
+
+
+def test_no_declared_tools_refuses_every_tool_call_but_not_final() -> None:
+    with pytest.raises(ToolEnvelopeInvalid):
+        parse_envelope(_env(kind="tool_call", name="grep", input={"pattern": "x"}), NONCE, allowed=frozenset())
+    assert parse_envelope(_env(kind="final", text="ok"), NONCE, allowed=frozenset()) == FinalAnswer("ok")
+
+
+def test_instructions_advertise_only_the_declared_subset() -> None:
+    text = render_instructions(NONCE, frozenset({"grep"}))
+    assert "grep" in text
+    assert "read_file" not in text
+    assert "- list" not in text
+    none = render_instructions(NONCE, frozenset())
+    assert "tool_call" not in none
+    assert NONCE in none
+
+
+def test_declared_tools_reads_both_definition_shapes() -> None:
+    from lexora.backends.codex_tool_relay import declared_tools
+
+    req = {"tools": [{"name": "grep"}, {"type": "function", "function": {"name": "list"}}]}
+    assert declared_tools(req) == frozenset({"grep", "list"})
+    assert declared_tools({}) == frozenset()
+    with pytest.raises(ToolEnvelopeInvalid):
+        declared_tools({"tools": [{"name": "write_file"}]})

@@ -150,17 +150,28 @@ def _tool_calls_to_blocks(tool_calls: Any) -> list[dict[str, Any]]:
 
     Added for the codex tool relay (S0, flag off by default); before it,
     ``tool_calls`` from any backend were dropped here, which turned a tool
-    request into an empty text answer. A call whose arguments are not a JSON
-    object raises ``ValueError`` (pinned by ``tests/api/
-    test_anthropic_compat_tool_use.py::test_non_object_arguments_raise``).
+    request into an empty text answer. Absent ``arguments`` (key missing or
+    ``None``) mean an empty object. Any supplied value is parsed and
+    validated without truthiness substitution: it must be a dict or a JSON
+    string encoding an object, and anything else (``[]``, ``False``, ``0``,
+    ``""``, ``"[1]"``, unparsable text) raises ``ValueError`` (pinned by
+    ``tests/api/test_anthropic_compat_tool_use.py::test_non_object_arguments_raise``).
     """
     if not tool_calls:
         return []
     blocks: list[dict[str, Any]] = []
     for call in tool_calls:
         function = call.get("function") or {}
-        arguments = function.get("arguments") or "{}"
-        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        arguments = function.get("arguments")
+        if arguments is None:
+            parsed: Any = {}
+        elif isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except json.JSONDecodeError as exc:
+                raise ValueError("tool call arguments must be a JSON object") from exc
+        else:
+            parsed = arguments
         if not isinstance(parsed, dict):
             raise ValueError("tool call arguments must be a JSON object")
         blocks.append({"type": "tool_use", "id": call.get("id"), "name": function.get("name"), "input": parsed})

@@ -34,7 +34,25 @@ def test_empty_text_answer_unchanged() -> None:
     assert out["content"] == [{"type": "text", "text": ""}]
 
 
-def test_non_object_arguments_raise() -> None:
-    msg = {"role": "assistant", "tool_calls": [{"id": "t", "function": {"name": "list", "arguments": "[1]"}}]}
+@pytest.mark.parametrize("arguments", ["[1]", [], False, 0, "", "  ", "not json", "null", "0", ["a"], 1.5])
+def test_non_object_arguments_raise(arguments: object) -> None:
+    # Supplied values are never truthiness-substituted (PR-gate lexora#135
+    # round 1, obj 3): falsy non-objects and the empty string raise too.
+    msg = {"role": "assistant", "tool_calls": [{"id": "t", "function": {"name": "list", "arguments": arguments}}]}
     with pytest.raises(ValueError):
         openai_to_anthropic_response(_resp(msg), "m")
+
+
+@pytest.mark.parametrize("function", [{"name": "list"}, {"name": "list", "arguments": None}])
+def test_absent_arguments_mean_empty_object(function: dict) -> None:
+    msg = {"role": "assistant", "tool_calls": [{"id": "t", "function": function}]}
+    out = openai_to_anthropic_response(_resp(msg), "m")
+    assert [b for b in out["content"] if b["type"] == "tool_use"][0]["input"] == {}
+
+
+@pytest.mark.parametrize("arguments", ["{}", {}, '{"path": "a"}', {"path": "a"}])
+def test_object_arguments_accepted(arguments: object) -> None:
+    msg = {"role": "assistant", "tool_calls": [{"id": "t", "function": {"name": "list", "arguments": arguments}}]}
+    out = openai_to_anthropic_response(_resp(msg), "m")
+    block = [b for b in out["content"] if b["type"] == "tool_use"][0]
+    assert block["input"] == (json.loads(arguments) if isinstance(arguments, str) else arguments)

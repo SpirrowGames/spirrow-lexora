@@ -183,3 +183,119 @@ async def test_slow_progress_past_silence_and_timeout_is_not_cut(tmp_path: Path)
 def test_progress_silence_must_be_positive(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         make(tmp_path, "relay:1", progress_silence_s=0)
+
+
+# ---- tool_use id lifecycle (PR-gate lexora#135 round 1, obj 1) -----------
+
+
+def _continuation(call: dict[str, Any]) -> dict[str, Any]:
+    req = first_request()
+    req["messages"] += [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": call["id"], "name": call["function"]["name"], "input": json.loads(call["function"]["arguments"])}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "x"}]},
+    ]
+    return req
+
+
+async def _issue(backend: CodexBackend) -> dict[str, Any]:
+    resp = await backend.chat_completions(first_request())
+    return resp["choices"][0]["message"]["tool_calls"][0]
+
+
+async def _hold_slot(backend: CodexBackend) -> Any:
+    import asyncio
+
+    backend._scenario = "relay_slow"  # type: ignore[attr-defined]
+    holder = asyncio.create_task(backend.chat_completions(first_request()))
+    loop = asyncio.get_running_loop()
+    end = loop.time() + 10.0
+    while not backend._semaphore.locked():
+        assert loop.time() < end, "holder never took the slot"
+        await asyncio.sleep(0.02)
+    backend._scenario = "relay:2"  # type: ignore[attr-defined]
+    return holder
+
+
+async def test_continuation_id_restored_after_slot_timeout(tmp_path: Path) -> None:
+    from lexora.backends.codex import CodexSlotTimeout
+
+    backend = make(tmp_path, "relay:2", progress_silence_s=1.0)
+    call = await _issue(backend)
+    holder = await _hold_slot(backend)
+    with pytest.raises(CodexSlotTimeout):
+        await backend.chat_completions(_continuation(call), slot_wait_s=0.2)
+    assert call["id"] in backend._relay_issued
+    await holder
+    # The same continuation is now accepted, and consumed by that run.
+    resp = await backend.chat_completions(_continuation(call))
+    assert resp["choices"][0]["finish_reason"] == "tool_calls"
+    assert call["id"] not in backend._relay_issued
+
+
+async def test_continuation_id_restored_after_cancel_while_queued(tmp_path: Path) -> None:
+    import asyncio
+
+    backend = make(tmp_path, "relay:2", progress_silence_s=1.0)
+    call = await _issue(backend)
+    holder = await _hold_slot(backend)
+    waiter = asyncio.create_task(backend.chat_completions(_continuation(call)))
+    await asyncio.sleep(0.2)
+    assert call["id"] not in backend._relay_issued  # reserved while queued
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert call["id"] in backend._relay_issued
+    await holder
+    resp = await backend.chat_completions(_continuation(call))
+    assert resp["choices"][0]["finish_reason"] == "tool_calls"
+
+
+async def test_continuation_id_not_consumed_by_validation_error(tmp_path: Path) -> None:
+    backend = make(tmp_path, "relay:2")
+    call = await _issue(backend)
+    bad = _continuation(call)
+    bad["messages"][-2]["content"][0]["input"]["undeclared"] = "x"
+    with pytest.raises(ToolEnvelopeInvalid):
+        await backend.chat_completions(bad)
+    assert call["id"] in backend._relay_issued
+    resp = await backend.chat_completions(_continuation(call))
+    assert resp["choices"][0]["finish_reason"] == "tool_calls"
+
+
+async def test_concurrent_duplicate_continuation_refused(tmp_path: Path) -> None:
+    import asyncio
+
+    backend = make(tmp_path, "relay:2", progress_silence_s=1.0)
+    call = await _issue(backend)
+    holder = await _hold_slot(backend)
+    first = asyncio.create_task(backend.chat_completions(_continuation(call)))
+    await asyncio.sleep(0.2)
+    with pytest.raises(ToolEnvelopeInvalid):
+        await backend.chat_completions(_continuation(call))
+    await holder
+    assert (await first)["choices"][0]["finish_reason"] == "tool_calls"
+    assert call["id"] not in backend._relay_issued
+
+
+async def test_continuation_id_consumed_once_codex_ran(tmp_path: Path) -> None:
+    backend = make(tmp_path, "relay:2", progress_silence_s=0.5)
+    call = await _issue(backend)
+    backend._scenario = "relay_stall"  # type: ignore[attr-defined]
+    with pytest.raises(CodexStalled):
+        await backend.chat_completions(_continuation(call))
+    # codex was spawned with the result in its prompt: the id is spent.
+    assert call["id"] not in backend._relay_issued
+
+
+# ---- declared tool subset (PR-gate lexora#135 round 1, obj 2) ------------
+
+
+async def test_call_outside_declared_subset_refused(tmp_path: Path) -> None:
+    backend = make(tmp_path, "relay:1")  # the fake asks for read_file first
+    req = first_request()
+    req["tools"] = [{"name": "grep", "input_schema": {"type": "object"}}]
+    with pytest.raises(ToolEnvelopeInvalid, match="did not declare"):
+        await backend.chat_completions(req)
+    assert backend._relay_issued == {}
+    prompt = json.loads((tmp_path / "codex-home" / "prompts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "- grep" in prompt and "- read_file" not in prompt and "- list" not in prompt
