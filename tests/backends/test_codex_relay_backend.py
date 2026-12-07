@@ -339,12 +339,14 @@ async def test_continuation_id_restored_after_spawn_failure(tmp_path: Path) -> N
 
 async def test_continuation_id_spent_by_sandbox_launch_failure(tmp_path: Path) -> None:
     """A sandbox that fails to start is classified from the stderr of a
-    process that was fed the prompt: the id is spent, not restored."""
-    from lexora.backends.codex import CodexError
+    process that was fed the prompt (``classify_failure`` -> a
+    ``CodexLaunchError``): the id is spent, not restored, although the
+    error class is the same one a failed spawn raises."""
+    from lexora.backends.codex import CodexLaunchError
 
     backend = make(tmp_path, "relay:2")
     call = await _issue(backend)
     backend._scenario = "relay_bwrap_fail"  # type: ignore[attr-defined]
-    with pytest.raises(CodexError):
+    with pytest.raises(CodexLaunchError, match="sandbox failed to start"):
         await backend.chat_completions(_continuation(call))
     assert call["id"] not in backend._relay_issued
