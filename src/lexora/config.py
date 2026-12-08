@@ -295,6 +295,24 @@ class CodexSettings(BaseModel):
             "runs at once, and ``slot_hold`` assumes a single slot."
         ),
     )
+    tool_relay: bool = Field(
+        default=False,
+        description=(
+            "S0 stage 1 (T-naysayer-tool-roundtrip-s0): relay the read-only "
+            "tools read_file / grep / list through a text envelope. Off by "
+            "default; no shipped config sets it. Turning it on for a "
+            "production tier is the stage-2 human (security) decision."
+        ),
+    )
+    progress_silence_s: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "S0 stage 1 check 3: when set, codex exec is read line by line "
+            "with no overall time limit and is stopped after this many "
+            "seconds without a progress event. Unset keeps the fixed timeout."
+        ),
+    )
 
     @model_validator(mode="after")
     def _restrict_sandbox_widening(self) -> "CodexSettings":

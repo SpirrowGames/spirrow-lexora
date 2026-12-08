@@ -159,6 +159,8 @@ UNPREFIXED_ENV: dict[str, str] = {
     "RO_BINDS": '["/env"]',
     "CLI_OVERRIDES": '["x=y"]',
     "MAX_CONCURRENCY": "77",
+    "TOOL_RELAY": "true",
+    "PROGRESS_SILENCE_S": "5",
     "STATE_DB_PATH": "/env/state.db",
     "DATA_CONTROLS_FILE": "/env/dc.json",
     "PRIMARY": "jev",
