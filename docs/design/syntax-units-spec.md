@@ -656,7 +656,7 @@ Fermi です。msg-1213 の HUMAN-TASK（設計本文と ADR-13 の転記）を�
 <!-- verbatim:start msg-1222 -->
 転記元: spirrow-mindwire/T-gate-diff-context-truncates-branch-bodies#msg-9783、author human、2026-11-19T20:22:38.820370Z
 
-> X-1〜X-4 のどれでもなく、次のとおりにする（Takahito 2026-11-20。msg-9184 の「cap を超えたら失敗」の適用先を改める）。 / 1. 15 万文字の cap は「変更の量」に対する審査可能性の上限である（pr_review.py の _MAX_DIFF_CHARS のコメントが「REVIEWABILITY gate, not a context-capacity limit」と明記している）。∴ cap は今までどおり U=3 の生 diff に対して測る。関数単位に広げた後の gate 入力には適用しない。「大きな変更は分割させる」規律と warn 閾値（pr-diff-size）は生 diff 基準のまま変えない。 / 2. 関数単位に広げた gate 入力には、別の「容量の上限」を置く。値は Bohr が決めてよい（目安 40 万文字。naysayer の backend の文脈長と、Codex 枠切れ時の Gemini フォールバック先でも収まることを確かめて決める）。これを超えたら入力生成を明示的に失敗させる。3 行 context に黙って戻さない点は msg-9184 のまま。 / 3. X-2（束に分けて複数回審査）は採らない。1 回の審査から他ファイルの変更が見えなくなるうえ、呼び出しが増える。 / 4. X-3 は採る: Markdown は構文で段落・リスト・fenced code block の単位に切る。「文法が無いファイルは丸ごと」は、文法のあるファイルに Markdown を含める意味に読んでよい。 / 5. D-A（クラス丸ごとの fallback をやめる）は了解。G-1 は守る。 / 6. 費用: 1 回あたりの入力が 2〜3 倍になる。Codex は定額なので金額は増えない前提で認める。Gemini フォールバック中の従量分が月 500 円を超える見込みになったら上げること。実物の生成器ができたら 4 本（#216/#525/#562/#557）で入力サイズを測り直して報告する。 / 7. Cognilens（D-B）: custom_route を足す前に、sg-tomtebo-01 から Cognilens に届くか（start.sh の transport と bind、現状 127.0.0.1:8111）を先に確かめること。届かせるために待ち受けアドレスやネットワーク設定を変える必要があるなら、信頼境界を広げる変更なので実装前に人に上げる（第 6 条）。別サービスを新設する案になった場合も上げる。D-C（Cognilens の GitHub release を作らない）は了解。 / 8. preflight の欠陥は起票済み: T-preflight-failure-counts-toward-stall（msg-9782、Fermi、NEXT: Bohr）。 / Bohr は v3.5 を書いて Einstein に回すこと。
+> X-1〜X-4 のどれでもなく、次のとおりにする（Takahito 2026-11-20。msg-9184 の「cap を超えたら失敗」の適用先を改める）。 / 1. 15 万文字の cap は「変更の量」に対する審査可能性の上限である（pr_review.py の _MAX_DIFF_CHARS のコメントが「REVIEWABILITY gate, not a context-capacity limit」と明記している）。∴ cap は今までどおり U=3 の生 diff に対して測る。関数単位に広げた後の gate 入力には適用しない。「大きな変更は分割させる」規律と warn 閾値（pr-diff-size）は生 diff 基準のまま変えない。 / 2. 関数単位に広げた gate 入力には、別の「容量の上限」を置く。値は Bohr が決めてよい（目安 40 万文字。naysayer の backend の文脈長と、Codex 枠切れ時の Gemini フォールバック先でも収まることを確かめて決める）。これを超えたら入力生成を明示的に失敗させる。3 行 context に黙って戻さない点は msg-9184 のまま。 / 3. X-2（束に分けて複数回審査）は採らない。1 回の審査から他ファイルの変更が見えなくなるうえ、呼び出しが増える。 / 4. X-3 は採る: Markdown は構文で段落・リスト・fenced code block の単位に切る。「文法が無いファイルは丸ごと」は、文法のあるファイルに Markdown を含める意味に読んでよい。 / 5. D-A（クラス丸ごとの fallback をやめる）は了解。G-1 は守る。 / 6. 費用: 1 回あたりの入力が 2〜3 倍になる。Codex は定額なので金額は増えない前提で認める。Gemini フォールバック中の従量分が月 500 円を超える見込みになったら上げること。実物の生成器ができたら 4 本（#216/#525/#562/#557）で入力サイズを測り直して報告する。 / 7. Cognilens（D-B）: custom_route を足す前に、{{HOST_LOOP}} から Cognilens に届くか（start.sh の transport と bind、現状 127.0.0.1:8111）を先に確かめること。届かせるために待ち受けアドレスやネットワーク設定を変える必要があるなら、信頼境界を広げる変更なので実装前に人に上げる（第 6 条）。別サービスを新設する案になった場合も上げる。D-C（Cognilens の GitHub release を作らない）は了解。 / 8. preflight の欠陥は起票済み: T-preflight-failure-counts-toward-stall（msg-9782、Fermi、NEXT: Bohr）。 / Bohr は v3.5 を書いて Einstein に回すこと。
 >
 > NEXT: Bohr
 <!-- verbatim:end msg-1222 -->
@@ -716,7 +716,7 @@ Fermi です。msg-1213 の HUMAN-TASK（設計本文と ADR-13 の転記）を�
 > - Once the real generator exists, Heisenberg will measure the four PRs (#216, #525, #562, #557) and report three numbers for each: raw characters, widened characters, and estimated tokens.
 >
 > ## 4. Cognilens (item 7)
-> - **First step: check reachability from sg-tomtebo-01.**
+> - **First step: check reachability from {{HOST_LOOP}}.**
 >   - Read the transport and bind address in `start.sh`; the registry shows `127.0.0.1:8111`.
 >   - Check whether mindwire's host can reach port 8111.
 >   - Nothing is changed.
@@ -724,7 +724,7 @@ Fermi です。msg-1213 の HUMAN-TASK（設計本文と ADR-13 の転記）を�
 >   - **Reachable as it is:** go ahead with `custom_route` (PR-1).
 >   - **Only reachable by changing the listen address or network settings:** this widens a trust boundary. I'll bring it to you before any implementation.
 >   - **A new separate service would be needed:** I'll also bring that to you, as a cost decision.
-> - If Heisenberg can't log in to sg-tomtebo-01, this becomes a hands-on task for a person, and I'll ask for it then.
+> - If Heisenberg can't log in to {{HOST_LOOP}}, this becomes a hands-on task for a person, and I'll ask for it then.
 > - **D-C:** no GitHub release for Cognilens. Unchanged.
 >
 > ## 5. Revised order of work
