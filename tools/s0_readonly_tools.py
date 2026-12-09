@@ -28,12 +28,23 @@ Refusals raise :class:`ToolRefused`; each ``reason`` code below is pinned in
 - ``path_outside_roots`` -- the path resolves, through a symlink, outside its
   root (``test_refuses_symlink_escape``).
 - ``not_found`` -- nothing at the path, or the wrong kind of entry.
+- ``pattern_invalid`` -- an empty ``grep`` pattern.
 
 A root that contains, equals, or lies inside a denied directory is refused
 when the tree is built (``test_root_overlapping_denied_dir_is_refused``), so
 ``codex_home`` cannot be made readable by configuration. ``grep`` and
 ``list`` never return an entry that a direct ``read_file`` would refuse
-(``test_grep_and_list_skip_denied_and_escaping_entries``).
+(``test_grep_and_list_skip_denied_and_escaping_entries``). That includes an
+entry whose own name is denied even when it is a symlink to a permitted file:
+the unresolved name is checked before the entry is resolved, and a file
+reached twice through symlinks is searched once
+(``test_grep_skips_denied_name_symlink_to_permitted_file``).
+
+``grep`` matches a literal substring, not a regular expression (PR #137 gate
+round 1, objection 2): a caller-supplied pattern is never compiled, so it
+cannot occupy this executor -- which runs outside the codex sandbox -- with
+catastrophic backtracking. A pattern such as ``(a+)+$`` is searched for as
+those six characters (``test_grep_pattern_is_literal_not_regex``).
 """
 
 from __future__ import annotations
@@ -176,20 +187,25 @@ class ReadOnlyTree:
         if r.real.is_file():
             return [r.real]
         out: list[Path] = []
+        seen: set[Path] = set()
         for dirpath, dirnames, filenames in os.walk(r.real, followlinks=False):
             here = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if d not in DENIED_NAMES and not (here / d).is_symlink())
             for f in sorted(filenames):
+                # The entry's own (unresolved) name first: a symlink named
+                # auth.json is refused by read_file even when it points at a
+                # permitted file, so it must not be searched either.
+                if f in DENIED_NAMES:
+                    continue
                 real = self._servable(here / f, r.root)
-                if real is not None and real.is_file():
+                if real is not None and real.is_file() and real not in seen:
+                    seen.add(real)
                     out.append(real)
         return out
 
     def grep(self, pattern: str, path_prefix: str | None = None, cursor: str | None = None) -> dict[str, Any]:
-        try:
-            rx = re.compile(pattern)
-        except re.error:
-            raise ToolRefused("pattern_invalid") from None
+        if not isinstance(pattern, str) or not pattern:
+            raise ToolRefused("pattern_invalid")
         starts = [self.resolve(path_prefix)] if path_prefix else [self.resolve(n) for n in sorted(self._roots)]
         skip = _cursor(cursor)
         matches: list[dict[str, Any]] = []
@@ -200,7 +216,7 @@ class ReadOnlyTree:
                 if b"\x00" in data[:_BINARY_PROBE_BYTES]:
                     continue
                 for no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                    if not rx.search(line):
+                    if pattern not in line:
                         continue
                     seen += 1
                     if seen <= skip:

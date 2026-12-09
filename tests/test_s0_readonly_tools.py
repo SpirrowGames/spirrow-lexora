@@ -169,7 +169,7 @@ def test_grep_pagination_and_bad_cursor(world, monkeypatch):
     second = t.grep("needle", cursor=first["next_cursor"])
     assert second["matches"][0]["path"] != first["matches"][0]["path"]
     _refused(lambda: t.grep("needle", cursor="-1"), "cursor_invalid")
-    _refused(lambda: t.grep("("), "pattern_invalid")
+    _refused(lambda: t.grep(""), "pattern_invalid")
 
 
 def test_not_found_and_unknown_tool(world):
@@ -178,3 +178,30 @@ def test_not_found_and_unknown_tool(world):
     _refused(lambda: t.read_file("fixtures/sub"), "not_found")
     _refused(lambda: t.list("fixtures/a.txt"), "not_found")
     _refused(lambda: t.execute("shell", {"cmd": "cat auth.json"}), "unknown_tool")
+
+
+def test_grep_skips_denied_name_symlink_to_permitted_file(world):
+    # PR #137 gate round 1, objection 1: a symlink NAMED auth.json that points
+    # at a permitted file. read_file refuses it by name; grep must not serve
+    # it either, and must not report the target's matches twice.
+    f = world["fixtures"]
+    (f / "auth.json").unlink()
+    _symlink(f / "auth.json", f / "a.txt")
+    _symlink(f / "alias.txt", f / "a.txt")
+    t = _tree(world)
+    _refused(lambda: t.read_file("fixtures/auth.json"), "path_denied")
+    res = t.grep("needle", "fixtures")
+    hits = [(m["path"], m["line"]) for m in res["matches"]]
+    assert hits == [("fixtures/a.txt", 2), ("fixtures/sub/b.txt", 1)]
+    assert "auth.json" not in [e["name"] for e in t.list("fixtures")["entries"]]
+
+
+def test_grep_pattern_is_literal_not_regex(world):
+    # PR #137 gate round 1, objection 2: a catastrophic-backtracking pattern
+    # is searched for literally, so it costs one substring scan per line.
+    f = world["fixtures"]
+    (f / "redos.txt").write_bytes(("a" * 50_000 + "!" + chr(10) + "x (a+)+$ y" + chr(10)).encode())
+    t = _tree(world)
+    res = t.grep("(a+)+$", "fixtures/redos.txt")
+    assert [(m["path"], m["line"]) for m in res["matches"]] == [("fixtures/redos.txt", 2)]
+    assert t.grep("needl.", "fixtures")["matches"] == []
