@@ -58,8 +58,13 @@ answer then. It is not hidden: the notice carries ``reason=codex_failed``,
 each one logs ``naysayer_codex_failed_fallback`` at WARNING with the
 exception's 300-character stderr snippet (the material for fixing
 ``_QUOTA_RE``), and ``CodexBackend`` holds codex for 5 minutes
-(``failure_hold``). The only error that does NOT fall back and reaches the
-caller is ``CodexUnsupportedInputError`` (a caller error).
+(``failure_hold``). The errors that do NOT fall back and reach the caller
+are ``CodexUnsupportedInputError`` (a caller error) and, with the codex
+``tool_relay`` flag on, the relay failures ``RELAY_FAILURES``
+(``ToolEnvelopeInvalid``, the relay's ``RedactionFailed``), which are also
+reported by a RELAY_FAILED notice (``_relay_failed``). A relay run that
+stalls (``CodexStalled``) is a ``CodexTimeout`` and falls back like one,
+with ``reason=review_failed`` in its notice.
 
 **Notifications (B-3), producer declaration.** Intended reader: the human
 operator (Takahito). Surface: a Discord webhook named by the
@@ -145,15 +150,18 @@ from lexora.backends.codex import (
     CodexNotVerifiedError,
     CodexQuotaError,
     CodexSlotTimeout,
+    CodexStalled,
     CodexTimeout,
     CodexToolUseViolation,
     CodexUnverifiableRun,
 )
+from lexora.backends.codex_tool_relay import ToolEnvelopeInvalid
 from lexora.backends.codex_data_controls import (
     REASON_DATA_CONTROLS_UNVERIFIED,
     RUNBOOK_POINTER,
 )
 from lexora.config import LEXORA_BACKEND_TIMEOUT_S, check_fallback_budget
+from lexora.ingress.gate import RedactionFailed
 from lexora.services.trace import current_trace_id
 from lexora.utils.logging import get_logger
 
@@ -191,6 +199,13 @@ FALLBACK_ERRORS: tuple[type[CodexError], ...] = (
     CodexFailureHold,
 )
 
+#: Relay failures (S0 tool relay, flag ``tool_relay``): never a fallback,
+#: always an explicit error to the caller, and reported by a RELAY_FAILED
+#: notice (``FallbackBackend._relay_failed``).
+RELAY_FAILURES: tuple[type[BaseException], ...] = (ToolEnvelopeInvalid, RedactionFailed)
+#: ``reason`` of a relay ``RedactionFailed`` in the notice and the log.
+REASON_RELAY_REDACTION_FAILED = "relay_redaction_failed"
+
 
 class NaysayerCodexUnavailable(BackendError):
     """``codex_only``: codex could not answer and nothing else may (no Gemini)."""
@@ -219,6 +234,9 @@ def fallback_reason(exc: CodexError) -> str:
         return "auth"
     if isinstance(exc, CodexLaunchError):
         return "launch_failed"
+    if isinstance(exc, CodexStalled):
+        # Only with ``progress_silence_s`` set: the watchdog saw no progress.
+        return exc.reason
     if isinstance(exc, CodexTimeout):
         return "timeout"
     if isinstance(exc, CodexSlotTimeout):
@@ -405,6 +423,14 @@ class FallbackBackend(Backend):
         # A-15-2b pre-expiry warning: UTC date of the last EXPIRING notice
         # delivered (or skipped for want of a webhook). In memory (B-7).
         self._expiry_warned_on: date | None = None
+        # RELAY_FAILED notices (S0 relay): failures not yet in a delivered
+        # notice, the last one's reason / detail, when the last notice went
+        # out, and whether one is in flight. In memory (B-7).
+        self._relay_unreported = 0
+        self._relay_last_reason: str | None = None
+        self._relay_last_detail = ""
+        self._relay_notice_at: datetime | None = None
+        self._relay_sending = False
         # Shadow state (B-5).
         self._shadow_task: asyncio.Task[None] | None = None
         self.shadow_skipped = 0
@@ -516,6 +542,9 @@ class FallbackBackend(Backend):
             except FALLBACK_ERRORS as exc:
                 reason = fallback_reason(exc)
                 self._note_failure(exc)
+            except RELAY_FAILURES as exc:
+                self._relay_failed(exc)
+                raise
             else:
                 self._route_codex()
                 self._codex_answered()
@@ -576,6 +605,70 @@ class FallbackBackend(Backend):
             logger.warning(
                 "naysayer_codex_failed_fallback", backend=self.name, error_class=type(exc).__name__, error=str(exc)
             )
+
+    # ---- relay failure notices (S0, row 4 of the PR #135 read-back) ----------
+
+    def _relay_failed(self, exc: BaseException) -> None:
+        """A relay request failed explicitly (``RELAY_FAILURES``). It is not
+        a fallback and changes no fallback state: the caller gets the error
+        (502 for ``ToolEnvelopeInvalid``, 500 for ``RedactionFailed``).
+
+        Producer declaration: intended reader and surface are the ones of
+        the B-3 notices (the operator; the ``LEXORA_FALLBACK_WEBHOOK_URL``
+        Discord webhook, never a chatroom thread). One RELAY_FAILED notice
+        goes out at once; further failures within ``check_interval_s`` are
+        counted and reported by the next notice, which ``notice_tick`` sends
+        when due, so a failure is never left unreported while a webhook is
+        set. A failed post keeps the count for the next tick. The text
+        carries the reason and ``ToolEnvelopeInvalid.detail`` (which names
+        the failed check, never the offending content) and no request
+        text. Pinned by ``tests/backends/test_fallback_relay_notice.py``."""
+        if isinstance(exc, ToolEnvelopeInvalid):
+            reason, detail = exc.reason, exc.detail
+        else:
+            reason, detail = REASON_RELAY_REDACTION_FAILED, ""
+        logger.warning("naysayer_relay_failed", backend=self.name, reason=reason, detail=detail)
+        self._relay_unreported += 1
+        self._relay_last_reason = reason
+        self._relay_last_detail = detail
+        if self._relay_notice_due(self._clock()):
+            task = asyncio.get_running_loop().create_task(self._send_relay_notice())
+            self._send_tasks.add(task)
+            task.add_done_callback(self._send_tasks.discard)
+        self._ensure_loop()
+
+    def _relay_notice_due(self, now: datetime) -> bool:
+        return (
+            self._relay_unreported > 0
+            and not self._relay_sending
+            and (
+                self._relay_notice_at is None
+                or now - self._relay_notice_at >= timedelta(seconds=self.check_interval_s)
+            )
+        )
+
+    def _relay_notice_text(self, count: int) -> str:
+        text = (
+            f"[Lexora naysayer] relay FAILED (mode={self.mode}): reason={self._relay_last_reason or 'unknown'} "
+            f"detail={self._relay_last_detail[:160] or 'none'} failures={count} "
+            f"(explicit errors to the caller; no fallback)"
+        )
+        return text[:NOTICE_MAX_CHARS]
+
+    async def _send_relay_notice(self) -> None:
+        if not self._relay_notice_due(self._clock()):
+            return
+        if not self.webhook_url:
+            self._relay_unreported = 0  # logged at WARNING per failure; nowhere else to send
+            return
+        self._relay_sending = True
+        count = self._relay_unreported
+        try:
+            if await self._post(self._relay_notice_text(count)):
+                self._relay_unreported -= count
+                self._relay_notice_at = self._clock()
+        finally:
+            self._relay_sending = False
 
     # ---- notifications (B-3) --------------------------------------------------
 
@@ -775,6 +868,7 @@ class FallbackBackend(Backend):
                     # (its STARTED) would only arrive after it, out of order.
                     if self.webhook_url and self._notice_seq == seq and self._pending_notice is parked:
                         self._pending_notice = None
+        await self._send_relay_notice()
         await self._expiry_tick()
 
     def _expiry_text(self, days_left: int, expires_at: datetime, verified_at: datetime) -> str:

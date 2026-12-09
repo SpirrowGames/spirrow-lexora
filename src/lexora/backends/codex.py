@@ -72,6 +72,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from lexora.backends.codex_tool_relay import (
+    FinalAnswer,
+    ToolEnvelopeInvalid,
+    build_relay_prompt,
+    declared_tools,
+    is_relay_request,
+    new_nonce,
+    new_tool_use_id,
+    parse_envelope,
+)
+from lexora.backends.codex_watchdog import CodexNoProgress, communicate_with_progress
 from lexora.backends.base import Backend, BackendError, UsageSink
 from lexora.backends.codex_data_controls import (
     REASON_DATA_CONTROLS_UNVERIFIED,
@@ -405,6 +416,16 @@ class CodexLaunchError(CodexError):
 
 class CodexTimeout(CodexError):
     """``codex exec`` did not finish within the backend timeout."""
+
+
+class CodexStalled(CodexTimeout):
+    """The progress watchdog stopped the run (S0 check 3): no progress event
+    for ``progress_silence_s``. A ``CodexTimeout`` so every existing timeout
+    consumer (fallback reason ``timeout``, the PR gate's degrade path) treats
+    it as an explicit failure; latched as ``aborted:no_progress``, because a
+    run killed mid-stream cannot show it ran no tool (D-1d)."""
+
+    reason = "review_failed"
 
 
 class CodexSlotTimeout(CodexError):
@@ -940,7 +961,17 @@ class ExecProgress:
     """How far ``_execute`` got; read by ``_run_gated`` on cancellation."""
 
     spawned: bool = False
+    #: Set once ``create_subprocess_exec`` has returned a process, i.e. a
+    #: process exists that may have read the prompt. ``spawned`` is set
+    #: just BEFORE the attempt, so a spawn that raises leaves this False.
+    process_started: bool = False
 
+
+#: How long an issued relay ``tool_use`` id stays answerable, and how many
+#: may be outstanding at once (oldest dropped first). An id bound, not a
+#: review time limit: a review that keeps calling tools issues new ids.
+RELAY_ID_TTL_S = 6 * 3600.0
+RELAY_MAX_OUTSTANDING = 256
 
 #: Hold after a quota failure whose reset time could not be parsed
 #: (``parse_reset_at`` returned ``None``; msg-329 / PR-2).
@@ -1019,8 +1050,19 @@ class CodexBackend(Backend):
         max_concurrency: int = 1,
         name: str = "codex",
         data_controls: DataControls | None = None,
+        tool_relay: bool = False,
+        progress_silence_s: float | None = None,
     ) -> None:
         self.codex_home = codex_home
+        #: S0 stage 1 flags (T-naysayer-tool-roundtrip-s0). Both default
+        #: off; with both off every request takes the pre-S0 path.
+        self.tool_relay = tool_relay
+        if progress_silence_s is not None and progress_silence_s <= 0:
+            raise ValueError(f"codex backend '{name}': progress_silence_s must be positive")
+        self.progress_silence_s = progress_silence_s
+        #: tool_use ids this process issued and has not seen answered:
+        #: id -> monotonic issue time. One-shot (popped on use).
+        self._relay_issued: dict[str, float] = {}
         self.state_store = state_store
         self.codex_bin = codex_bin
         self.bwrap_bin = bwrap_bin
@@ -1444,12 +1486,22 @@ class CodexBackend(Backend):
                     )
                 except OSError as exc:
                     raise CodexLaunchError(f"could not start codex exec: {exc}") from exc
+                if progress is not None:
+                    progress.process_started = True
                 try:
-                    stdout_b, stderr_b = await asyncio.wait_for(
-                        process.communicate(input=prompt.encode("utf-8")), timeout=limit
-                    )
+                    if self.progress_silence_s is not None:
+                        # S0 check 3: no overall limit; progress or stop.
+                        stdout_b, stderr_b = await communicate_with_progress(
+                            process, prompt.encode("utf-8"), self.progress_silence_s
+                        )
+                    else:
+                        stdout_b, stderr_b = await asyncio.wait_for(
+                            process.communicate(input=prompt.encode("utf-8")), timeout=limit
+                        )
                 except BaseException as exc:
                     await _kill_and_reap(process)
+                    if isinstance(exc, CodexNoProgress):
+                        raise CodexStalled(str(exc)) from exc
                     if isinstance(exc, asyncio.TimeoutError):
                         raise CodexTimeout(f"codex exec timed out after {limit}s") from exc
                     raise
@@ -1539,6 +1591,7 @@ class CodexBackend(Backend):
         *,
         timeout: float | None = None,
         slot_wait_s: float | None = None,
+        progress: ExecProgress | None = None,
     ) -> tuple[str, CodexUsage]:
         """The production path: gate -> ``_execute`` -> D-1c/D-1d latch -> classify.
 
@@ -1579,6 +1632,10 @@ class CodexBackend(Backend):
         failure before the spawn (the run is finished, never latched) with
         the same ``CodexNotVerifiedError`` the entry check raises. Quota and
         failure holds are not re-read: they are about capacity, not safety.
+
+        ``progress``: an ``ExecProgress`` the caller can read after an
+        exception to learn whether the spawn was attempted (the relay uses
+        it to give an unconsumed ``tool_use`` id back).
         """
         availability = availability if availability is not None else await self.codex_availability()
         if availability.error is not None:
@@ -1593,7 +1650,7 @@ class CodexBackend(Backend):
             ) from exc
         self._in_flight.add(run_seq)
         try:
-            progress = ExecProgress()
+            progress = progress if progress is not None else ExecProgress()
             run: CodexRun | None = None
             latch: list[str] | None
             pending: BaseException | None
@@ -1606,6 +1663,8 @@ class CodexBackend(Backend):
                     slot_wait_s=slot_wait_s,
                     before_spawn=self._recheck_gate,
                 )
+            except CodexStalled as exc:
+                latch, pending = ["aborted:no_progress"], exc
             except CodexTimeout as exc:
                 latch, pending = ["aborted:timeout"], exc
             except asyncio.CancelledError as exc:
@@ -1702,6 +1761,122 @@ class CodexBackend(Backend):
         ]
         return clone
 
+    # ---- S0 tool relay (flag ``tool_relay``) ---------------------------
+
+    def _check_issued_id(self, request: Mapping[str, Any]) -> str | None:
+        """The ``tool_use_id`` the request answers, checked against the ids
+        this process issued and has not handed to a run. ``None`` when the
+        request answers none. Raises ``ToolEnvelopeInvalid`` for an id never
+        issued here, already used, reserved by a continuation in progress,
+        or older than ``RELAY_ID_TTL_S``. Reads only: ``_relay_turn``
+        reserves and consumes."""
+        now = time.monotonic()
+        for tid, issued in list(self._relay_issued.items()):
+            if now - issued > RELAY_ID_TTL_S:
+                del self._relay_issued[tid]
+        messages = request.get("messages")
+        last = messages[-1] if isinstance(messages, list) and messages else None
+        content = last.get("content") if isinstance(last, dict) else None
+        ids = [
+            b.get("tool_use_id")
+            for b in (content if isinstance(content, list) else [])
+            if isinstance(b, dict) and b.get("type") == "tool_result"
+        ]
+        if not ids:
+            return None
+        if len(ids) != 1 or not isinstance(ids[0], str) or ids[0] not in self._relay_issued:
+            raise ToolEnvelopeInvalid("tool_result does not answer a tool_use id this backend issued")
+        # The answered id must also be the last tool_use of the history.
+        prior = [
+            b.get("id")
+            for m in messages[:-1]
+            if isinstance(m, dict) and isinstance(m.get("content"), list)
+            for b in m["content"]
+            if isinstance(b, dict) and b.get("type") == "tool_use"
+        ]
+        if not prior or prior[-1] != ids[0]:
+            raise ToolEnvelopeInvalid("tool_result does not answer the latest tool_use")
+        return ids[0]
+
+    async def _relay_turn(
+        self,
+        request: dict[str, Any],
+        availability: CodexAvailability | None,
+        *,
+        timeout: float | None,
+        slot_wait_s: float | None,
+    ) -> dict[str, Any]:
+        """One relay turn: check + redact the history, run codex once, and
+        answer with either the final text or ONE ``tool_use`` (as an OpenAI
+        ``tool_calls`` entry). Codex itself runs no tool; ``classify_events``
+        is unchanged. Every contract break raises ``ToolEnvelopeInvalid``
+        before codex runs (request side) or instead of an answer (envelope
+        side); pinned in ``tests/backends/test_codex_relay_backend.py``.
+
+        The answered id's lifecycle (PR-gate lexora#135 round 1, obj 1):
+        the request is validated in full first, without touching the id; the
+        id is then RESERVED (removed from ``_relay_issued``, so a concurrent
+        duplicate is refused as unknown) for the run; if the run fails
+        before codex is spawned -- slot timeout, cancellation while queued,
+        the gate re-check, a failed spawn -- the id is put back and the
+        same continuation can be retried. "Before the spawn" means no
+        process was created (``ExecProgress.process_started`` is False): a
+        ``CodexLaunchError`` classified from a sandbox's stderr comes from a
+        process that was fed the prompt, so it spends the id (S0-PR-b, the
+        open point of the PR-gate APPROVE on lexora#135). Once a process
+        exists the id is consumed whatever the outcome. Pinned in
+        ``tests/backends/test_codex_relay_backend.py::test_continuation_id_restored_after_slot_timeout``,
+        ``::test_continuation_id_restored_after_cancel_while_queued``,
+        ``::test_continuation_id_not_consumed_by_validation_error``,
+        ``::test_concurrent_duplicate_continuation_refused`` and
+        ``::test_continuation_id_consumed_once_codex_ran``,
+        ``::test_continuation_id_restored_after_spawn_failure`` and
+        ``::test_continuation_id_spent_by_sandbox_launch_failure``."""
+        issued = self._check_issued_id(request)
+        allowed = declared_tools(request)
+        nonce = new_nonce()
+        prompt = build_relay_prompt(request, nonce, issued)
+        requested = request.get("model")
+        reserved_at = self._relay_issued.pop(issued) if issued is not None else None
+        progress = ExecProgress()
+        try:
+            text, usage = await self._run_gated(
+                prompt,
+                self.resolve_model(requested),
+                availability,
+                timeout=timeout,
+                slot_wait_s=slot_wait_s,
+                progress=progress,
+            )
+        except BaseException as exc:
+            if issued is not None and reserved_at is not None and not progress.process_started:
+                self._relay_issued[issued] = reserved_at
+            raise
+        parsed = parse_envelope(text, nonce, allowed=allowed)
+        response = self._response("", requested or self.resolve_model(None), usage)
+        choice = response["choices"][0]
+        if isinstance(parsed, FinalAnswer):
+            choice["message"]["content"] = parsed.text
+            return response
+        if len(self._relay_issued) >= RELAY_MAX_OUTSTANDING:
+            oldest = min(self._relay_issued, key=self._relay_issued.__getitem__)
+            del self._relay_issued[oldest]
+        tid = new_tool_use_id()
+        self._relay_issued[tid] = time.monotonic()
+        choice["message"] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tid,
+                    "type": "function",
+                    "function": {"name": parsed.name, "arguments": json.dumps(parsed.input, ensure_ascii=False)},
+                }
+            ],
+        }
+        choice["finish_reason"] = "tool_calls"
+        return response
+
     # ---- Backend interface -------------------------------------------
 
     def _response(self, content: str, model: str, usage: CodexUsage) -> dict[str, Any]:
@@ -1754,6 +1929,8 @@ class CodexBackend(Backend):
         """``availability``: this request's ``codex_availability()`` result,
         when the caller (the fallback wrapper) already evaluated it.
         ``timeout`` / ``slot_wait_s``: see ``_run_gated``."""
+        if self.tool_relay and is_relay_request(request):
+            return await self._relay_turn(request, availability, timeout=timeout, slot_wait_s=slot_wait_s)
         prompt = request_to_prompt(request)
         requested = request.get("model")
         text, usage = await self._run_gated(
@@ -1776,6 +1953,10 @@ class CodexBackend(Backend):
         check: streaming partial text would hand the caller output from a
         run that is then discarded for having executed a tool.
         """
+        if is_relay_request(request):
+            # The relay answers with a tool_use block, which this one-burst
+            # stream does not carry; refused, flag or not.
+            raise CodexUnsupportedInputError("codex tool relay is not available on the streaming path")
         prompt = request_to_prompt(request)
         requested = request.get("model")
         text, usage = await self._run_gated(
