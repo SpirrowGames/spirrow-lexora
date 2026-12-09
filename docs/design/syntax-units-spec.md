@@ -1,3 +1,6 @@
+---
+spec_id: SPEC-2026-12-07-syntax-units-api
+---
 # T-syntax-units-api — 仕様本文（chatroom からの逐語転記）
 
 この文書は spirrow-lexora / chatroom スレッド `T-syntax-units-api` に投稿された仕様本文を、**元の msg-id 付きで逐語のまま**転記したものです。Takahito の裁定（msg-1239、2026-12-06）に基づき、Fermi（claude.ai セッション）が作成しました。
