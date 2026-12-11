@@ -203,12 +203,12 @@ async def test_shipped_listing_is_the_tiers_plus_the_declared_concrete_names() -
     listing = await router.list_all_models()
     ids = [m["id"] for m in listing["data"]]
     assert ids == [
-        # codex: on no tier directly (the naysayer tier reaches it through
-        # the fallback wrapper `naysayer-codex`, which declares no model), but
-        # declared, so routable by name; the verify gate refuses every
-        # request until it is opened. `gemini-3.1-pro-preview` and the
-        # `naysayer-gemini` tier left with the gemini backend (2026-11-10).
-        "gpt-6.1-sol",
+        # codex's `gpt-6.1-sol` is not listed: a concrete name behind a
+        # codex chain is not routable by name, because only a tier applies
+        # redaction (T-naysayer-tool-roundtrip-s0 msg-1404). The naysayer
+        # tier still reaches it through `naysayer-codex`.
+        # `gemini-3.1-pro-preview` and the `naysayer-gemini` tier left with
+        # the gemini backend (2026-11-10).
         "claude-code-opus",
         "claude-code-sonnet",
         "claude-sonnet-4-20250514",
@@ -255,8 +255,9 @@ async def test_shipped_advertised_set_equals_routable_set() -> None:
         f"routable but not advertised (hidden): {sorted(routable - advertised)}"
     )
     # Not vacuous: an empty listing would satisfy set equality against an
-    # empty routable set, and this config declares plenty.
-    assert len(advertised) >= 10
+    # empty routable set, and this config declares plenty. (9, not 10:
+    # the codex model left the by-name index, msg-1404.)
+    assert len(advertised) >= 9
 
 
 @pytest.mark.asyncio

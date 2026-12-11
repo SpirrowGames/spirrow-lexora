@@ -16,7 +16,7 @@
 | ホスト | Lexora の本番ホスト `{{HOST_SERVICES}}`（[[platform:infra-registry]]）（msg-1352） |
 | 測定用 `codex_home` | `$S0_HOME`：本番の `codex.codex_home`（`config/lexora_config.yaml`）と同じ親ディレクトリの `codex-home-s0`。本番の `codex_home` は共有しない |
 | 所有者と権限 | 本番と同じ service user、ディレクトリは `700`（msg-1352 条件 4） |
-| 測定用 Lexora プロセス | `127.0.0.1:8111` だけで待ち受ける。本番の unit とは別の transient unit `lexora-s0` |
+| 測定用 Lexora プロセス | `127.0.0.1:8119` だけで待ち受ける（8111 は本番の Cognilens の登録ポートなので使わない。msg-1402）。本番の unit とは別の transient unit `lexora-s0` |
 | 測定用 config | `config/s0_measurement.yaml`。測定用の WorkingDirectory `$S0_WORK` に `config/lexora_config.yaml` として置く。`data/`（cost・decision・codex の DB と停止ファイル）も `$S0_WORK` の下にでき、本番とは分かれる |
 | 測定用 tier | `s0-measure` だけ。codex backend に直接付く（fallback wrapper を通さない）ので、`codex_timeout_s` と起動時の不等式はこの経路に無い。`progress_silence_s: 180` で、止めるのは silence watchdog だけ |
 | 読める範囲 | 合成 fixture と `git archive d8df116` で書き出した spirrow-lexora（`.git` を含まない） |
@@ -151,3 +151,5 @@ systemctl start lexora-s0-teardown.timer
 - 測定用 tier が conductor と本番の naysayer 経路から呼べないこと（msg-1336 条件 1）：repo の側は `tests/test_s0_measurement_config.py` で固定しました（本番 config に測定用 tier も S0 の flag も無い、測定用プロセスは 127.0.0.1 だけで待ち受け `s0-measure` 以外を 404 にする、S0 の flag を持つ config は 127.0.0.1 と `s0_guard` が無いと起動しない）。conductor が測定用プロセスと別のホストで動いていることはテストでは示せないので、開始前にこのスレッドで確かめる。
 - 手順 7 の期限を守る代替手段（§3.0 (b)）を、Takahito がこのスレッドでまだ承認していない。
 - 撤去 unit の 3 つの確認（§3.0 (a)）を、出力を添えてこのスレッドにまだ書いていない。
+- ADR-07・15・16・19・23・24・26 と §10 との照合を済ませ、その結果をこのスレッドにまだ載せていない（msg-1403 / msg-1404 で開始条件に追加）。
+- 配置した後に、測定プロセスが `127.0.0.1:8119` で bind できたことをまだ確かめていない。8119 は services ホストの deploy registry に登録されたポート（8000・8110・8111・8112・8115）と重ならないことを `tests/test_s0_measurement_config.py::test_measurement_port_is_not_a_registered_service_port` で固定しているが、registry に無いことは空いていることの証明ではない（msg-1403）。S0 harness の接続先も 8119 にする。

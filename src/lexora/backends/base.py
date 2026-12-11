@@ -47,7 +47,9 @@ class ModelNotFoundError(BackendError):
             model_name: The name the caller requested. Forwarded as the
                 ``param`` value in the OpenAI error envelope.
             reason: Machine-readable classifier for server-side logging /
-                metrics. One of ``"unknown"`` or ``"ambiguous"``. Not
+                metrics. One of ``"unknown"``, ``"ambiguous"`` or
+                ``"codex_by_name"`` (a concrete model name served by a
+                codex chain, requested without its tier). Not
                 exposed on the API — the API code stays ``model_not_found``
                 regardless.
         """
