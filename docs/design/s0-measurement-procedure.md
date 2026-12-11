@@ -152,4 +152,4 @@ systemctl start lexora-s0-teardown.timer
 - 手順 7 の期限を守る代替手段（§3.0 (b)）を、Takahito がこのスレッドでまだ承認していない。
 - 撤去 unit の 3 つの確認（§3.0 (a)）を、出力を添えてこのスレッドにまだ書いていない。
 - ADR-07・15・16・19・23・24・26 と §10 との照合を済ませ、その結果をこのスレッドにまだ載せていない（msg-1403 / msg-1404 で開始条件に追加）。
-- 配置した後に、測定プロセスが `127.0.0.1:8119` で bind できたことをまだ確かめていない。8119 は services ホストの deploy registry に登録されたポート（8000・8110・8111・8112・8115）と重ならないことを `tests/test_s0_measurement_config.py::test_measurement_port_is_not_a_registered_service_port` で固定しているが、registry に無いことは空いていることの証明ではない（msg-1403）。S0 harness の接続先も 8119 にする。
+- 配置した後に、測定プロセスが `127.0.0.1:8119` で bind できたことをまだ確かめていない。8119 は services ホストの deploy registry に登録されたポート（8000・8110・8111・8112・8115）と重ならないことを `tests/test_s0_measurement_config.py::test_measurement_port_is_not_a_registered_service_port` で固定しているが、このテストの登録ポート一覧は 2026-12-12 時点の registry を写した snapshot で、後から登録されたサービスは反映されない。配置の直前に registry を読み直して一覧を更新すること。また、registry に無いことは空いていることの証明ではない（msg-1403）。S0 harness の接続先も 8119 にする。

@@ -93,11 +93,17 @@ def test_measurement_binds_loopback_on_its_own_port() -> None:
     assert meas.s0_guard.production_status_url == "http://127.0.0.1:8110/v1/naysayer/status"
 
 
-#: Ports registered on the services host in the deploy registry (Magickit
-#: ``host_task_targets``, read by Bohr in msg-1402): 8111 is the production
-#: Cognilens. The measurement process must not take any of them. Not being
-#: registered is not proof the port is free; the bind is checked on the host
-#: after deploy (msg-1403 / msg-1404 start condition 7).
+#: SNAPSHOT of the ports registered on the services host in the deploy
+#: registry (Magickit ``host_task_targets``). This is a hand-copied snapshot,
+#: not a live read: it was read by Bohr in msg-1402 and re-read by Heisenberg
+#: on 2026-12-12 (cognilens 8111, conclair 8115, lexora 8110, prismind 8112,
+#: vllm-32b 8000). A service registered later is NOT reflected here until
+#: someone updates this set, so this test cannot catch a later collision.
+#: Before deploying the measurement process, re-read the registry and
+#: update this set. 8111 is the production Cognilens. The measurement
+#: process must not take any of them. Not being registered is not proof the
+#: port is free; the bind is checked on the host after deploy (msg-1403 /
+#: msg-1404 start condition 7).
 REGISTERED_SERVICE_PORTS = frozenset({8000, 8110, 8111, 8112, 8115})
 
 
