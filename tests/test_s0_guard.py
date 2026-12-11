@@ -505,3 +505,129 @@ async def test_tripped_guard_keeps_session_on_stop(tmp_path: Path) -> None:
     await guard.stop()
     assert guard.session_file.exists()
     assert halt.exists()
+
+
+# ---- PR #140 gate round 2 ------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [[], {}, ["codex"], {"codex": 1}])
+def test_container_mode_is_a_mistyped_sign(mode: Any) -> None:
+    """Objection 1: an unhashable ``mode`` is a sign, not a ``TypeError``."""
+    assert "status_unexpected:mode:mistyped" in production_signs(_status(mode=mode))
+
+
+@pytest.mark.parametrize("mode", [[], {}])
+async def test_container_mode_trips_poller_and_cancels_active_run(tmp_path: Path, mode: Any) -> None:
+    production = Production()
+    guard = ProductionGuard(production, halt_file=tmp_path / "halt.json", poll_interval_s=0.01)
+    codex = FakeCodex()
+    backend = S0GuardedBackend(codex, guard)
+    guard.start()
+    try:
+        call = asyncio.ensure_future(backend.chat_completions({"model": "s0-measure"}))
+        await asyncio.wait_for(codex.started.wait(), 1)
+        production.status = _status(mode=mode)
+        with pytest.raises(S0MeasurementHalted) as info:
+            await asyncio.wait_for(call, 2)
+        assert "status_unexpected:mode:mistyped" in info.value.reason
+        assert codex.cancelled == 1
+        assert (tmp_path / "halt.json").exists()
+    finally:
+        await guard.stop()
+
+
+async def test_status_judgement_error_trips_and_cancels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any exception while judging the body trips the guard; the poller never dies silently."""
+    import lexora.s0.guard as guard_module
+
+    production = Production()
+    guard = ProductionGuard(production, halt_file=tmp_path / "halt.json", poll_interval_s=0.01)
+    codex = FakeCodex()
+    backend = S0GuardedBackend(codex, guard)
+    guard.start()
+    try:
+        call = asyncio.ensure_future(backend.chat_completions({"model": "s0-measure"}))
+        await asyncio.wait_for(codex.started.wait(), 1)
+
+        def broken(status: Any) -> list[str]:
+            raise TypeError("unforeseen shape")
+
+        monkeypatch.setattr(guard_module, "production_signs", broken)
+        with pytest.raises(S0MeasurementHalted) as info:
+            await asyncio.wait_for(call, 2)
+        assert info.value.reason == "status_unexpected:judgement_error:TypeError"
+        assert codex.cancelled == 1
+    finally:
+        await guard.stop()
+
+
+async def test_initial_poll_trip_with_unwritable_halt_file_halts_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Objection 2: production is in trouble at start-up, before any launch,
+    and the halt file cannot be written. The session file written by
+    ``start()`` before the first poll still halts the restart."""
+    import lexora.s0.guard as guard_module
+
+    halt = tmp_path / "halt.json"
+    real_write = guard_module._write_durably
+
+    def failing_write(path: Path, text: str) -> None:
+        if path == halt:
+            raise OSError("disk full")
+        real_write(path, text)
+
+    monkeypatch.setattr(guard_module, "_write_durably", failing_write)
+    production = Production()
+    production.status = _status(refused_since=3)
+    first = ProductionGuard(production, halt_file=halt, poll_interval_s=0.01)
+    first.start()
+    for _ in range(100):
+        if first.tripped:
+            break
+        await asyncio.sleep(0.01)
+    assert first.tripped
+    await first.stop()
+    assert not halt.exists()
+    assert first.session_file.exists()
+    monkeypatch.setattr(guard_module, "_write_durably", real_write)
+
+    second = ProductionGuard(Production(), halt_file=halt)  # production recovered
+    assert second.reason == "uncleared_session"
+    codex = FakeCodex()
+    with pytest.raises(S0MeasurementHalted):
+        await S0GuardedBackend(codex, second).chat_completions({})
+    assert codex.launches == 0
+
+
+async def test_start_refused_when_session_unwritable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Objection 2: no session marker, no operation -- start() raises and never polls."""
+    import lexora.s0.guard as guard_module
+    from lexora.s0.guard import S0GuardStartRefused
+
+    def failing_write(path: Path, text: str) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(guard_module, "_write_durably", failing_write)
+    production = Production()
+    guard = ProductionGuard(production, halt_file=tmp_path / "halt.json", poll_interval_s=0.01)
+    with pytest.raises(S0GuardStartRefused):
+        guard.start()
+    assert guard.tripped
+    assert guard._loop_task is None
+    assert production.calls == 0
+    codex = FakeCodex()
+    with pytest.raises(S0MeasurementHalted):
+        await S0GuardedBackend(codex, guard).chat_completions({})
+    assert codex.launches == 0
+
+
+async def test_start_of_already_halted_guard_does_not_poll(tmp_path: Path) -> None:
+    halt = tmp_path / "halt.json"
+    halt.write_text('{"reason": "quota_hold"}\n', encoding="utf-8")
+    production = Production()
+    guard = ProductionGuard(production, halt_file=halt, poll_interval_s=0.01)
+    guard.start()  # already durably halted: no raise, no poll
+    assert guard._loop_task is None
+    await guard.stop()
+    assert production.calls == 0

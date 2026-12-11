@@ -75,6 +75,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             poll_interval_s=settings.s0_guard.poll_interval_s,
         )
         wrapped = install_guard(app.state.backend_router, guard)
+        # Raises S0GuardStartRefused when the session file cannot be
+        # written: the measurement process then does not start.
         guard.start()
         app.state.s0_guard = guard
         logger.warning("s0_guard_installed", backends=wrapped, tripped=guard.reason)

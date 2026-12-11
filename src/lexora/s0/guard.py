@@ -65,6 +65,14 @@ logger = get_logger(__name__)
 Probe = Callable[[], Awaitable[dict[str, Any]]]
 
 
+class S0GuardStartRefused(RuntimeError):
+    """The guard could not record its session durably; the process must not start."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"S0 production guard refused to start ({reason})")
+
+
 class S0MeasurementHalted(BackendError):
     """The production guard has tripped: no measurement run may start."""
 
@@ -105,7 +113,9 @@ def _schema_errors(status: dict[str, Any]) -> list[str]:
     def count(v: Any) -> bool:
         return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
-    need(status, "mode", lambda v: v in _MODES, "")
+    # ``isinstance`` first: ``[] in frozenset`` raises ``TypeError`` (PR #140
+    # gate round 2 objection 1).
+    need(status, "mode", lambda v: isinstance(v, str) and v in _MODES, "")
     need(status, "configured_mode", lambda v: v == "codex_only", "")
     need(status, "fallback_since", opt_str, "")
     need(status, "refused_since", count, "")
@@ -183,21 +193,23 @@ class ProductionGuard:
     * ``halt_file`` -- written on a trip. While it exists, every process
       starts tripped.
     * the session file (``<halt_file>.session``) -- written and fsynced
-      before the first launch of a process, removed only by a clean
+      by :meth:`start` before the first poll (and, for a guard used without
+      :meth:`start`, before the first launch), removed only by a clean
       :meth:`stop` of a guard that never tripped. A process that finds it
       already present at start (the previous process tripped, crashed, or
       could not write the halt file) starts tripped, as
       ``uncleared_session``. So a trip whose halt-file write failed still
       leaves the session file behind, and the restart is halted.
 
-    If the session file cannot be written, the guard trips and no run
-    starts. Resuming after either file is left behind is the human decision
+    If the session file cannot be written, the guard trips, no run starts,
+    and :meth:`start` raises :class:`S0GuardStartRefused`. Resuming after either file is left behind is the human decision
     in the thread: a person removes the file(s).
 
     Pinned by ``tests/test_s0_guard.py::test_unwritable_halt_file_still_halts_restart``,
     ``tests/test_s0_guard.py::test_uncleared_session_halts_restart``,
     ``tests/test_s0_guard.py::test_unwritable_session_refuses_launch`` and
-    ``tests/test_s0_guard.py::test_clean_stop_clears_session``.
+    ``tests/test_s0_guard.py::test_clean_stop_clears_session`` and
+    ``tests/test_s0_guard.py::test_initial_poll_trip_with_unwritable_halt_file_halts_restart``.
     """
 
     def __init__(self, probe: Probe, *, halt_file: str | Path, poll_interval_s: float = 5.0) -> None:
@@ -209,6 +221,7 @@ class ProductionGuard:
         self._loop_task: asyncio.Task[None] | None = None
         self._session_open = False
         self.reason: str | None = None
+        self._started_tripped = False
         if self.halt_file.exists():
             try:
                 previous = self.halt_file.read_text(encoding="utf-8").strip()
@@ -217,6 +230,9 @@ class ProductionGuard:
             self.reason = f"halt_file_present:{previous or 'unreadable'}"
         elif self.session_file.exists():
             self.reason = "uncleared_session"
+        # A guard that starts tripped is already durably halted by the file
+        # that tripped it; it needs no session of its own and never polls.
+        self._started_tripped = self.reason is not None
 
     @property
     def tripped(self) -> bool:
@@ -230,8 +246,9 @@ class ProductionGuard:
             try:
                 _write_durably(self.halt_file, json.dumps({"reason": reason}) + "\n")
             except OSError as exc:
-                # The session file (written before any launch, never removed
-                # after a trip) still halts the next start.
+                # The session file (written before polling starts and before
+                # any launch, never removed after a trip) still halts the
+                # next start.
                 logger.error("s0_guard_halt_file_unwritable", path=str(self.halt_file), error=str(exc))
         for task in list(self._running):
             task.cancel()
@@ -256,7 +273,15 @@ class ProductionGuard:
         except Exception as exc:  # noqa: BLE001 - not knowing is a sign
             self.trip(f"production_unreadable:{type(exc).__name__}")
             return
-        signs = production_signs(status)
+        try:
+            signs = production_signs(status)
+        except Exception as exc:  # noqa: BLE001 - a body we cannot judge is a sign
+            # Fail closed for any shape the schema check did not foresee
+            # (PR #140 gate round 2 objection 1); never let the poller die
+            # without tripping. Pinned by
+            # ``tests/test_s0_guard.py::test_status_judgement_error_trips_and_cancels``.
+            self.trip(f"status_unexpected:judgement_error:{type(exc).__name__}")
+            return
         if signs:
             self.trip(",".join(signs))
 
@@ -293,8 +318,20 @@ class ProductionGuard:
             self.unregister(task)
 
     def start(self) -> None:
-        """Start polling (call from a running event loop)."""
-        if self._loop_task is None:
+        """Record the session durably, then start polling (call from a running loop).
+
+        The session file is written before the first poll, so a trip found
+        by that poll is durable even when the halt-file write fails (PR #140
+        gate round 2 objection 2). If the session file cannot be written the
+        guard trips and this raises :class:`S0GuardStartRefused`: the
+        process does not start. Pinned by
+        ``tests/test_s0_guard.py::test_initial_poll_trip_with_unwritable_halt_file_halts_restart``
+        and ``tests/test_s0_guard.py::test_start_refused_when_session_unwritable``.
+        """
+        self._open_session()
+        if not self._session_open and not self._started_tripped:
+            raise S0GuardStartRefused(self.reason or "session_unwritable")
+        if self._loop_task is None and not self.tripped:
             self._loop_task = asyncio.get_running_loop().create_task(self._poll())
 
     async def stop(self) -> None:
