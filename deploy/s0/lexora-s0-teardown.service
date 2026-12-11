@@ -1,0 +1,25 @@
+# S0 measurement teardown, steps 1-5 (T-naysayer-tool-roundtrip-s0).
+# docs/design/s0-measurement-procedure.md §3.0 (a). Installed at
+# /etc/systemd/system/ right after the measurement login, before lexora-s0
+# starts; removed only after the timer has fired and its log shows steps 1-5 ok.
+# Replace every <...> before installing; `systemd-analyze verify` must pass.
+[Unit]
+Description=S0 measurement teardown (steps 1-5)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=S0_HOME=<the measurement codex_home, /srv/lexora/codex-home-s0>
+Environment=S0_WORK=<the measurement WorkingDirectory>
+Environment=S0_SERVICE_USER=<the production service user>
+Environment=S0_PORT=8111
+Environment=S0_UNIT=lexora-s0
+Environment=S0_TIER=s0-measure
+Environment=PROD_CONFIG=<the production config/lexora_config.yaml>
+Environment=PROD_ENV_FILES=<the production unit's EnvironmentFile paths, ':'-separated>
+Environment=CODEX_BIN=<the codex executable the production config uses>
+ExecStart=/bin/sh -c '/usr/bin/python3 /usr/local/libexec/lexora-s0-teardown >> /var/log/lexora-s0-teardown.log 2>&1'
+
+[Install]
+# Every boot runs the teardown: a reboot during the measurement ends it.
+WantedBy=multi-user.target

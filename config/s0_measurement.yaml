@@ -1,0 +1,75 @@
+# S0 段階 2 の測定専用 Lexora の config（T-naysayer-tool-roundtrip-s0）。
+#
+# 本番の config ではありません。本番の lexora_config.yaml は変えません
+# （2026-12-11 Takahito 承認：本番の §7.4・本番の config・本番の naysayer の経路は変えない）。
+# 置き方と外し方は docs/design/s0-measurement-procedure.md（§0・§3）。測定用プロセスの
+# WorkingDirectory に config/lexora_config.yaml としてこのファイルを置き、data/ もそこに作るので、
+# cost / decision / codex の DB は本番と分かれます。
+#
+# 構造で担保していること（tests/test_s0_measurement_config.py が固定）:
+#   - 127.0.0.1 だけで待ち受ける。tool_relay / progress_silence_s を持つ config は
+#     127.0.0.1 と s0_guard が無いと起動を拒否される（config.py Settings）。
+#   - tier は s0-measure 1 つだけ。naysayer tier は無いので、naysayer を名指す要求は 404。
+#     本番の config に s0-measure は無いので、本番に s0-measure を名指しても 404。
+#   - tier は codex backend に直接付く（fallback wrapper を通さない）。codex_timeout_s と
+#     起動時の不等式（check_fallback_budget）はこの経路に無く、progress_silence_s があるので
+#     1 回の実行に固定の上限はない。止めるのは silence watchdog だけ（msg-1365 (A)）。
+#   - s0_guard：本番の /v1/naysayer/status に 502 / rate limit / latch の兆候が出たら、
+#     実行中の測定を止め、それ以降の起動を拒否する（src/lexora/s0/guard.py）。
+
+server:
+  host: "127.0.0.1"
+  port: 8111
+
+logging:
+  format: "json"
+  level: "INFO"
+
+s0_guard:
+  production_status_url: "http://127.0.0.1:8110/v1/naysayer/status"
+  poll_interval_s: 5
+  probe_timeout_s: 5
+  halt_file: "data/s0-halted.json"
+
+routing:
+  enabled: true
+  default_backend: "s0-codex"
+  classifier:
+    enabled: false
+  tiers:
+    s0-measure:
+      backend: "s0-codex"
+      model: "gpt-6.1-sol"
+      redact: true
+      description: "S0 測定専用（127.0.0.1、S0 harness だけが呼ぶ）"
+  backends:
+    s0-codex:
+      type: "codex"
+      health_check: false
+      models:
+        - name: "gpt-6.1-sol"
+          capabilities: ["reasoning", "analysis", "general"]
+          description: "S0 measurement codex (dedicated codex_home)"
+      codex:
+        # 本番の /srv/lexora/codex-home とは別。本番の auth.json は共有しない（msg-1352）。
+        codex_home: "/srv/lexora/codex-home-s0"
+        max_concurrency: 1
+        ro_binds: []
+        # 本番と同じツール無効化。カタログは測定用 codex_home に
+        # `python -m lexora.tools.codex_catalog` で書く。
+        cli_overrides:
+          - 'model_catalog_json="/srv/lexora/codex-home-s0/lexora_model_catalog.json"'
+          - "features.shell_tool=false"
+          - "features.view_image=false"
+          - "features.goals=false"
+          - "features.multi_agent=false"
+          - "tools.experimental_request_user_input.enabled=false"
+          - "features.apps=false"
+          - "features.plugins=false"
+          - 'web_search="disabled"'
+        state_db_path: "data/codex-s0.db"
+        data_controls_file: "data/codex_data_controls-s0.yaml"
+        tool_relay: true
+        # check 3：この秒数、進捗イベントが無ければ止める（失敗したレビュー）。
+        # 時間の上限ではない。進捗が続く限り実行は止めない。
+        progress_silence_s: 180

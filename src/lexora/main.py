@@ -61,6 +61,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         routing_settings=settings.routing,
         vllm_settings=settings.vllm,
     )
+    # S0 measurement process only (config section ``s0_guard``; the
+    # production config has none): every codex backend runs behind the
+    # production guard, which stops the measurement on a production 502 /
+    # rate-limit sign (T-naysayer-tool-roundtrip-s0, human ruling 2026-12-11).
+    app.state.s0_guard = None
+    if settings.s0_guard is not None:
+        from lexora.s0.guard import ProductionGuard, http_probe, install_guard
+
+        guard = ProductionGuard(
+            http_probe(settings.s0_guard.production_status_url, settings.s0_guard.probe_timeout_s),
+            halt_file=settings.s0_guard.halt_file,
+            poll_interval_s=settings.s0_guard.poll_interval_s,
+        )
+        wrapped = install_guard(app.state.backend_router, guard)
+        guard.start()
+        app.state.s0_guard = guard
+        logger.warning("s0_guard_installed", backends=wrapped, tripped=guard.reason)
     # For backward compatibility, also expose default backend as 'backend'
     app.state.backend = app.state.backend_router.default_backend
 
@@ -111,6 +128,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Shutdown
     logger.info("lexora_shutting_down")
+    s0_guard = getattr(app.state, "s0_guard", None)
+    if s0_guard is not None:
+        await s0_guard.stop()
     await app.state.backend_router.close()
     for lock in getattr(app.state, "codex_locks", []):
         lock.release()

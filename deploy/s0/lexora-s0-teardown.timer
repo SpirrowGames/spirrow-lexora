@@ -1,0 +1,12 @@
+# S0 measurement teardown timer (T-naysayer-tool-roundtrip-s0, procedure §3.0 (a)).
+# Fires at T0 + 44 h, T0 being the measurement login time posted in the thread.
+[Unit]
+Description=S0 measurement teardown at T0 + 44 h
+
+[Timer]
+OnCalendar=<T0 + 44 h as YYYY-MM-DD HH:MM:SS UTC>
+Persistent=true
+Unit=lexora-s0-teardown.service
+
+[Install]
+WantedBy=timers.target
