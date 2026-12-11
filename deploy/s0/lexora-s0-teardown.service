@@ -12,7 +12,7 @@ Type=oneshot
 Environment=S0_HOME=<the measurement codex_home, /srv/lexora/codex-home-s0>
 Environment=S0_WORK=<the measurement WorkingDirectory>
 Environment=S0_SERVICE_USER=<the production service user>
-Environment=S0_PORT=8111
+Environment=S0_PORT=8119
 Environment=S0_UNIT=lexora-s0
 Environment=S0_TIER=s0-measure
 Environment=PROD_CONFIG=<the production config/lexora_config.yaml>

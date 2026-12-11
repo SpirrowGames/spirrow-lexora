@@ -55,6 +55,15 @@ class BackendRouter:
         #: Per-tier ingress settings (ADR-14 §7.3; msg-802 §5): computed once
         #: here so the ingress gate never walks backend settings per request.
         self._tier_ingress: dict[str, TierIngress] = {}
+        #: Concrete model names declared by a backend whose chain contains
+        #: codex (``RoutingSettings.chain_has_codex``), mapped to that backend.
+        #: They are kept OUT of the by-name index, as ambiguous names are: a
+        #: by-name request skips tier ingress and its redaction (S-1), which
+        #: is keyed on the tier name (T-naysayer-tool-roundtrip-s0 msg-1376 /
+        #: msg-1404). Refused in ``get_backend_for_model`` and left out of
+        #: ``/v1/models``. Pinned by
+        #: ``tests/test_router_codex_by_name.py::test_by_name_codex_request_is_refused_before_the_backend``.
+        self._codex_by_name: dict[str, str] = {}
 
         if self._routing_enabled and routing_settings.backends:
             # Multi-backend mode using factory.
@@ -122,6 +131,16 @@ class BackendRouter:
                         # by-name index so ``get_backend_for_model`` treats
                         # it as "ambiguous, refuse", not "found in one
                         # arbitrary backend".
+                        continue
+                    if routing_settings.chain_has_codex(name):
+                        # No by-name route into a codex chain: only a tier
+                        # applies redaction (msg-1404 [security-tighten]).
+                        self._codex_by_name[model_info.name] = name
+                        logger.info(
+                            "model_route_codex_tier_only",
+                            model=model_info.name,
+                            backend=name,
+                        )
                         continue
                     self._model_to_backend[model_info.name] = name
                     logger.info(
@@ -270,6 +289,30 @@ class BackendRouter:
             f"/v1/models for the names it does accept."
         )
 
+    def _refuse_codex_by_name(self, model: str) -> None:
+        """Refuse a by-name request for a model served by a codex chain.
+
+        Called only for names that were not a tier alias. Tier ingress
+        (``apply_ingress``) looks the request up by the tier name, so a
+        request naming the concrete model behind a codex chain reached the
+        codex backend unredacted (T-naysayer-tool-roundtrip-s0 msg-1376).
+        It is refused here, before any backend is called, instead of being
+        silently re-read as a tier ([security-tighten], msg-1404).
+        """
+        backend_name = self._codex_by_name.get(model)
+        if backend_name is None:
+            return
+        logger.warning("model_codex_by_name_refused", model=model, backend=backend_name)
+        raise ModelNotFoundError(
+            message=(
+                f"Model '{model}' is served by a codex backend and can only be "
+                f"requested through a tier, which applies redaction. See GET "
+                f"/v1/models for the tier names this gateway accepts."
+            ),
+            model_name=model,
+            reason="codex_by_name",
+        )
+
     def get_backend_for_model(self, model: str) -> Backend:
         """Get the appropriate backend for a model.
 
@@ -291,7 +334,10 @@ class BackendRouter:
             ModelNotFoundError: When ``model`` is neither a registered tier
                 nor a declared model name (R-2: unknown), or when the name
                 is declared by two or more backends (R-1a: ambiguous). Both
-                cases surface to the caller as HTTP 404.
+                cases surface to the caller as HTTP 404. Also raised (reason
+                ``codex_by_name``) when a by-name request resolves to a
+                backend whose chain contains codex: only a tier applies
+                redaction, so the concrete name is refused.
             BackendError: When the resolved backend name does not exist in
                 the router's backend map. This is a configuration defect
                 rather than a routing decision — it would only happen when
@@ -317,7 +363,10 @@ class BackendRouter:
                     model_name=model,
                     reason="ambiguous",
                 )
-            # 3) By-name index.
+            # 3) A concrete name behind a codex chain: refuse (msg-1404).
+            # It would skip tier ingress and its redaction.
+            self._refuse_codex_by_name(model)
+            # 4) By-name index.
             backend_name = self._model_to_backend.get(model)
         if backend_name is None:
             # R-2 scope: fall-through refusal applies only in
@@ -397,6 +446,7 @@ class BackendRouter:
                     model_name=model,
                     reason="ambiguous",
                 )
+            self._refuse_codex_by_name(model)
             backend_name = self._model_to_backend.get(model)
         if backend_name is None:
             # Same single/multi-mode split as get_backend_for_model — the

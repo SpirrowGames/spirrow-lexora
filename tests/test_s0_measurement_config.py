@@ -88,9 +88,33 @@ def test_production_and_measurement_share_no_codex_state() -> None:
 def test_measurement_binds_loopback_on_its_own_port() -> None:
     meas, prod = create_settings(MEASUREMENT), create_settings(PRODUCTION)
     assert meas.server.host == S0_MEASUREMENT_HOST == "127.0.0.1"
-    assert meas.server.port == 8111
+    assert meas.server.port == 8119
     assert meas.s0_guard is not None
     assert meas.s0_guard.production_status_url == "http://127.0.0.1:8110/v1/naysayer/status"
+
+
+#: Ports registered on the services host in the deploy registry (Magickit
+#: ``host_task_targets``, read by Bohr in msg-1402): 8111 is the production
+#: Cognilens. The measurement process must not take any of them. Not being
+#: registered is not proof the port is free; the bind is checked on the host
+#: after deploy (msg-1403 / msg-1404 start condition 7).
+REGISTERED_SERVICE_PORTS = frozenset({8000, 8110, 8111, 8112, 8115})
+
+
+def test_measurement_port_is_not_a_registered_service_port() -> None:
+    meas = create_settings(MEASUREMENT)
+    assert meas.server.port not in REGISTERED_SERVICE_PORTS
+
+
+def test_measurement_port_is_the_one_teardown_and_its_unit_check() -> None:
+    """The teardown checks nothing listens on the measurement port; it has to
+    be the same port, in the script default and in the unit."""
+    from tests.test_s0_teardown import td
+
+    port = create_settings(MEASUREMENT).server.port
+    assert td.Teardown.__dataclass_fields__["port"].default == port
+    unit = (ROOT / "deploy" / "s0" / "lexora-s0-teardown.service").read_text(encoding="utf-8")
+    assert f"Environment=S0_PORT={port}\n" in unit
 
 
 def test_measurement_has_one_codex_only_tier_with_redaction() -> None:
