@@ -5,8 +5,9 @@
 - msg-1336（human）：段階 2 の権限拡張の承認と条件 1〜4
 - msg-1352（human）：測定専用 `codex_home` の承認（security）と条件 1〜5
 - msg-1351（Einstein）：48 時間の期限で、測定の途中でもプロセスを止めて撤去する
+- 2026-12-11 の human 判断（msg-1365 の (A)）：測定専用 tier に限り §7.4 の 1 回の実行ごとの固定上限と起動時の不等式を外し、silence watchdog だけで止める。条件として、本番の 502 / rate limit の兆候で測定を止める仕組みを測定プロセス側に自動で入れる
 
-**この文書の承認だけでは測定を始めません。** §7.4 の固定上限の例外（goal）が決まり、測定用 config が gate を通り、deploy request（msg-1336 条件 4）が記録されるまで、どの手順も実行しません。
+**この文書の承認だけでは測定を始めません。** 測定用 config（`config/s0_measurement.yaml`）が gate を通り、deploy request（msg-1336 条件 4）が記録され、§4 の条件がすべて満たされるまで、どの手順も実行しません。
 
 ## 0. 名前と置き場所
 
@@ -15,7 +16,9 @@
 | ホスト | Lexora の本番ホスト `{{HOST_SERVICES}}`（[[platform:infra-registry]]）（msg-1352） |
 | 測定用 `codex_home` | `$S0_HOME`：本番の `codex.codex_home`（`config/lexora_config.yaml`）と同じ親ディレクトリの `codex-home-s0`。本番の `codex_home` は共有しない |
 | 所有者と権限 | 本番と同じ service user、ディレクトリは `700`（msg-1352 条件 4） |
-| 測定用 Lexora プロセス | `127.0.0.1` だけで待ち受ける。本番の unit とは別の transient unit `lexora-s0` |
+| 測定用 Lexora プロセス | `127.0.0.1:8111` だけで待ち受ける。本番の unit とは別の transient unit `lexora-s0` |
+| 測定用 config | `config/s0_measurement.yaml`。測定用の WorkingDirectory `$S0_WORK` に `config/lexora_config.yaml` として置く。`data/`（cost・decision・codex の DB と停止ファイル）も `$S0_WORK` の下にでき、本番とは分かれる |
+| 測定用 tier | `s0-measure` だけ。codex backend に直接付く（fallback wrapper を通さない）ので、`codex_timeout_s` と起動時の不等式はこの経路に無い。`progress_silence_s: 180` で、止めるのは silence watchdog だけ |
 | 読める範囲 | 合成 fixture と `git archive d8df116` で書き出した spirrow-lexora（`.git` を含まない） |
 | 実行する側 | S0 harness。ファイルの読み取りは `tools/s0_readonly_tools.py` だけが行う |
 
@@ -45,11 +48,19 @@ Takahito がいる時間に行います。
   - check 5（障害注入）：6 回
 - **測定にかける時間は合計 4 時間まで**（48 時間の期限の中で数えます）。
 - **時間帯**：本番の naysayer が少ない時間帯に行います。開始前に、本番の naysayer に処理中の要求が無いこと、直前 1 時間に要求が少ないことを、本番の cost 記録で確かめます。
-- **その場で止める条件**（本番優先）：本番で次のどれかが 1 回でも出たら、測定用プロセスを止めます（§3 の手順 1）。
-  - naysayer 経路の 502（`NaysayerCodexUnavailable`）
-  - codex の `quota` 分類のエラー（`CodexQuotaError`。usage limit / rate limit / 429）
-  - 本番の codex の latch
-  - 止めたあと、残りの測定を再開するかどうかは、このスレッドで決めます。
+- **その場で止める条件**（本番優先）：本番で次のどれかが 1 回でも出たら、測定を止めます。**人の監視には頼らず、測定プロセスが自動で止めます**（2026-12-11 の human 判断の条件。`src/lexora/s0/guard.py`、config の `s0_guard`）。
+  - 測定プロセスは、本番の `http://127.0.0.1:8110/v1/naysayer/status` を 5 秒ごとと、各起動の直前に読みます。
+  - 兆候として扱うもの：
+    - naysayer 経路の 502（`NaysayerCodexUnavailable`）：`fallback_since` がある、`refused_since` が 1 以上、`mode` が `unavailable`
+    - codex の `quota` 分類のエラー（usage limit / rate limit / 429）：`codex_disabled_reason` が `quota_hold`、または `quota_hold_until` がある
+    - 本番の codex の latch、そのほか codex が閉じている状態：`codex_disabled_reason` がある
+    - 本番の状態を読めない（接続できない、200 以外、形が違う）。分からないときは止めます
+      - 「形が違う」は厳密に判定します（PR #140 gate 1 回目の指摘 1）。`mode`・`configured_mode`（`codex_only` であること）・`fallback_since`・`refused_since`・`codex.codex_disabled_reason`・`codex.quota_hold_until`・`codex.inflight_runs` のどれかが無い、または型が違えば兆候です。`mode` が `codex` 以外のときも兆候です
+  - 兆候を見つけたら、実行中の測定を止め（codex exec は kill され、測定用 state DB に `aborted:cancelled` が残ります）、`$S0_WORK/data/s0-halted.json` を書きます。それ以降の起動はすべて断ります。プロセスを再起動しても、このファイルがある間は断ります。
+  - streaming の実行も、chunk の合間（受け手が次の chunk を待っていない間）を含めて、実行が終わるまで止める対象です（PR #140 gate 1 回目の指摘 2）。
+  - 停止ファイルが書けなかった場合（ディスクが一杯など）にも再起動で止まるように、もう 1 つ記録を持ちます（PR #140 gate 1 回目の指摘 3）。プロセスは本番の状態を最初に読む前（起動直後、最初の測定の起動より前）に `$S0_WORK/data/s0-halted.json.session` を書いて fsync し、書けなければプロセス自体が起動しません（PR #140 gate 2 回目の指摘 2）。このファイルは、兆候で止まらずに正常に終了したときにだけ消えます。起動時にこのファイルが残っていれば（兆候で止まった、停止ファイルが書けなかった、異常終了した）、止まった状態で始まります。再開するときは、決まったあとで人がこの 2 つのファイルを消します。
+  - これは時間の上限ではありません。実行にかかった時間は見ません。
+  - 止めたあと、残りの測定を再開するかどうかは、このスレッドで決めます。再開するときは、決まったあとで人が停止ファイルを消します。
 
 ## 3. 撤去の手順（msg-1352 条件 3）
 
@@ -101,13 +112,13 @@ systemctl start lexora-s0-teardown.timer
   2. `systemctl list-timers lexora-s0-teardown.timer` の NEXT が、書いた T0＋44 時間と一致する
   3. `systemd-analyze verify /etc/systemd/system/lexora-s0-teardown.{service,timer}` がエラーを出さない
 
-`lexora-s0-teardown` は手順 1〜5 をこの順に実行し、各手順の確認に失敗したら非 0 で終わる script です。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。中身は次のとおりで、測定用 config を入れる PR で同じものを置き、gate を通します（それまでは測定を始めません。§4）。
+`lexora-s0-teardown` は `tools/s0_teardown.py` を `/usr/local/libexec/lexora-s0-teardown` に置いたものです（標準ライブラリだけで動きます。手順 4 の本番設定の確認だけは、unit の `PROD_PYTHON` に書いた本番の virtualenv の python で `lexora.s0.verify_production` を動かします）。unit ファイルは `deploy/s0/` にあり、`<...>` を埋めてから置きます。script は手順 1〜5 をこの順にすべて実行し（前の手順が失敗しても、認証情報を消す手順 3 まで必ず進みます）、どれかの確認に失敗したら非 0 で終わります。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。`tests/test_s0_teardown.py` で固定しています。中身は次のとおりです。
 
 1. `systemctl stop lexora-s0`（unit が無ければそのまま進む）。`CODEX_HOME=$S0_HOME` を持つプロセスが無いことと、測定用ポートで待ち受けが無いことを確かめる
 2. service user で `CODEX_HOME=$S0_HOME codex logout`（失敗しても 3 に進む。トークンの実体は 3 で消える）
-3. `rm -rf "$S0_HOME"` のあと `test ! -e "$S0_HOME"`
-4. 測定用 config を消し、`tool_relay` が on の tier がどの config にも無いことを確かめる
-5. 本番 config と本番サービスの環境に測定用 tier の名前が無いことを確かめる
+3. `$S0_HOME` を消し、残っていないことを確かめる（名前に `codex-home-s0` を含まない path は消さずに失敗にする）
+4. `$S0_WORK/config/lexora_config.yaml`（測定用 config）を消す。測定の記録（`$S0_WORK/data/`）は残す。そのあと、本番の**実際に効く設定**を確かめる（PR #140 gate 1 回目の指摘 5）。本番 config を、本番の環境ファイルを適用したうえで、アプリ自身の loader（`create_settings`）で読み、どの codex backend も `tool_relay` が off で `progress_silence_s` が無いこと、`s0-measure` tier も `s0_guard` も測定用 `codex_home` も無いことを確かめる。YAML の書き方（`!!bool true`、`True`、flow mapping）や環境変数に左右されません。loader が読めない・断る場合も失敗です。環境ファイルの値は argv に載せず、検査側が自分で読みます
+5. 文字列での二重の確認：本番 config と本番の環境ファイルに `s0-measure`・`codex-home-s0`・`s0_guard`・`progress_silence_s` が無いことを確かめる。本番 config や、指定した環境ファイルのどれかが読めない（無い、ディレクトリ、UTF-8 でない）場合は、飛ばさずに失敗にする（PR #140 gate 1 回目の指摘 4）。この場合も手順 1〜4 は実行済みです
 
 結果は `/var/log/lexora-s0-teardown.log` に残ります。手で撤去を済ませた場合も、timer は止めずに発火させます。timer が発火してログで手順 1〜5 の成功を確かめたあとで、2 つの unit を disable して unit ファイルを外します（手順 8 の報告に含めます）。測定用 unit の `RuntimeMaxSec` は、これとは別の二重の止め具として残します。
 
@@ -126,7 +137,7 @@ systemctl start lexora-s0-teardown.timer
    - 期限を確実に守るため、unit は `RuntimeMaxSec`（ログイン時刻から 48 時間に届く値）を付けて起動します。これは測定用プロセス全体の期限で、1 回の codex の実行の上限（§7.4、goal で別に判断）とは別のものです。
 2. **測定用 `CODEX_HOME` で logout する。** `CODEX_HOME=$S0_HOME codex logout`
 3. **`codex_home` を消して、消えたことを確かめる。** `rm -rf $S0_HOME` のあと `test ! -e $S0_HOME`。
-4. **flag を off にする。** 測定用 config を消し、`tool_relay` が on の tier がどの config にも無いことを確かめる。
+4. **flag を off にする。** 測定用 config を消し、本番の実際に効く設定（アプリの loader で読んだもの）で `tool_relay` が off であることを確かめる。
 5. **本番 config に測定用 tier が無いことを確かめる。** 本番の `config/lexora_config.yaml` と、本番サービスの環境に、測定用 tier の名前が無いこと。
 6. **本番がまだ通ることを確かめる。** 本番の `codex_home` で `verify_codex` を通す。
 7. **サーバ側の session を失効させる（人の作業）。** `codex logout` がサーバ側の session を消したかは、こちらから確かめられません（msg-1350 §3）。そのため、Takahito が OpenAI のアカウント画面で、測定用ログインの session を失効させます。
@@ -135,8 +146,8 @@ systemctl start lexora-s0-teardown.timer
 
 ## 4. 始める前に止める条件（msg-1352 条件 5）
 
-- §7.4 の固定上限の例外（goal）がまだ決まっていない。
+- §7.4 の固定上限の例外（goal）は 2026-12-11 に (A) で決まりました。範囲は測定専用 tier と 48 時間の中だけです。測定全体の 4 時間・30 回（§2）と撤去の期限（§3.0）はそのまま守ります。
 - msg-1336 の承認範囲（測定専用 tier 1 つ、上流 host 1 つ、S0 harness からのみ、fixture と `spirrow-lexora@d8df116` の読み取りのみ、最長 48 時間）と食い違う点が見つかった。
-- 測定用 tier が conductor と本番の naysayer 経路から呼べないことを、テストでまだ確かめていない（msg-1336 条件 1）。
+- 測定用 tier が conductor と本番の naysayer 経路から呼べないこと（msg-1336 条件 1）：repo の側は `tests/test_s0_measurement_config.py` で固定しました（本番 config に測定用 tier も S0 の flag も無い、測定用プロセスは 127.0.0.1 だけで待ち受け `s0-measure` 以外を 404 にする、S0 の flag を持つ config は 127.0.0.1 と `s0_guard` が無いと起動しない）。conductor が測定用プロセスと別のホストで動いていることはテストでは示せないので、開始前にこのスレッドで確かめる。
 - 手順 7 の期限を守る代替手段（§3.0 (b)）を、Takahito がこのスレッドでまだ承認していない。
 - 撤去 unit の 3 つの確認（§3.0 (a)）を、出力を添えてこのスレッドにまだ書いていない。

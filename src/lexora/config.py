@@ -913,6 +913,57 @@ class RoutingSettings(BaseModel):
         return self
 
 
+#: The only host an S0 measurement process may bind (msg-1352 / msg-1334:
+#: "127.0.0.1 だけで待ち受ける測定専用プロセス").
+S0_MEASUREMENT_HOST = "127.0.0.1"
+
+
+class S0GuardSettings(BaseModel):
+    """The S0 measurement process's production guard (T-naysayer-tool-roundtrip-s0,
+    human ruling of 2026-12-11 on msg-1365 (A), condition on msg-1352 condition 2).
+
+    Present only in the measurement config. When set, ``lexora.s0.guard``
+    polls the production Lexora's ``/v1/naysayer/status`` and, on a sign of
+    a production 502 or rate limit (or when production cannot be read),
+    cancels the running measurement run and refuses every later launch.
+    It is not a time limit: it never looks at how long a run has taken.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    production_status_url: str = Field(
+        description=(
+            "The production Lexora's naysayer status endpoint on the same host, "
+            "e.g. http://127.0.0.1:8110/v1/naysayer/status. Loopback only."
+        ),
+    )
+    poll_interval_s: float = Field(default=5.0, gt=0, le=60, description="Seconds between two probes.")
+    probe_timeout_s: float = Field(default=5.0, gt=0, le=30, description="HTTP timeout of one probe.")
+    halt_file: str = Field(
+        description=(
+            "File written when the guard trips. While it exists the measurement "
+            "process refuses every launch, across restarts too. A second file, "
+            "<halt_file>.session, is written before the first launch and removed only "
+            "by a clean stop that never tripped; a start that finds it also refuses "
+            "every launch. Removing either is a human decision in the thread (resume or not)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _loopback_only(self) -> "S0GuardSettings":
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(self.production_status_url)
+        if parts.scheme != "http" or parts.hostname != S0_MEASUREMENT_HOST:
+            raise ValueError(
+                f"s0_guard.production_status_url must be http://{S0_MEASUREMENT_HOST}:<port>/..., "
+                f"got {self.production_status_url!r}"
+            )
+        if parts.path != "/v1/naysayer/status":
+            raise ValueError("s0_guard.production_status_url must point at /v1/naysayer/status")
+        return self
+
+
 class ServerSettings(BaseModel):
     """Server settings."""
 
@@ -986,6 +1037,44 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     decision: DecisionSettings = Field(default_factory=DecisionSettings)
+    s0_guard: S0GuardSettings | None = Field(
+        default=None,
+        description="S0 measurement process only; see S0GuardSettings.",
+    )
+
+    @model_validator(mode="after")
+    def _s0_flags_only_in_measurement_process(self) -> "Settings":
+        """``tool_relay`` and ``progress_silence_s`` belong to the S0
+        measurement process alone (msg-1336 condition 1; human ruling of
+        2026-12-11: production §7.4, config and naysayer route unchanged).
+
+        A config that sets either on any codex backend must bind
+        ``127.0.0.1`` and carry ``s0_guard``; otherwise it is refused at
+        load time. ``progress_silence_s`` is the run with no fixed per-run
+        limit, so this keeps that run out of any process reachable from
+        another host. Pinned by
+        ``tests/test_s0_measurement_config.py::test_s0_flags_refused_outside_measurement_process``.
+        """
+        flagged = [
+            name
+            for name, backend in self.routing.backends.items()
+            if backend.codex is not None
+            and (backend.codex.tool_relay or backend.codex.progress_silence_s is not None)
+        ]
+        if not flagged:
+            return self
+        if self.server.host != S0_MEASUREMENT_HOST:
+            raise ValueError(
+                f"codex backend(s) {flagged} set tool_relay / progress_silence_s, which only the "
+                f"S0 measurement process may do, so server.host must be {S0_MEASUREMENT_HOST!r} "
+                f"(got {self.server.host!r})"
+            )
+        if self.s0_guard is None:
+            raise ValueError(
+                f"codex backend(s) {flagged} set tool_relay / progress_silence_s, which only the "
+                f"S0 measurement process may do, so the config must carry 's0_guard'"
+            )
+        return self
 
 
 def load_yaml_config(config_path: Path | None = None) -> dict:
@@ -1199,6 +1288,7 @@ def create_settings(config_path: Path | None = None) -> Settings:
     logging_config = yaml_config.get("logging", {})
     routing_config = yaml_config.get("routing", {})
     decision_config = yaml_config.get("decision", {})
+    s0_guard_config = yaml_config.get("s0_guard")
 
     # Parse backends if provided
     routing_settings_kwargs: dict = {}
@@ -1273,6 +1363,7 @@ def create_settings(config_path: Path | None = None) -> Settings:
         logging=LoggingSettings(**logging_config),
         routing=routing_settings,
         decision=DecisionSettings(**decision_config),
+        s0_guard=S0GuardSettings(**s0_guard_config) if s0_guard_config is not None else None,
     )
 
 
