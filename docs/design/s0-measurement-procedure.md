@@ -55,7 +55,10 @@ Takahito がいる時間に行います。
     - codex の `quota` 分類のエラー（usage limit / rate limit / 429）：`codex_disabled_reason` が `quota_hold`、または `quota_hold_until` がある
     - 本番の codex の latch、そのほか codex が閉じている状態：`codex_disabled_reason` がある
     - 本番の状態を読めない（接続できない、200 以外、形が違う）。分からないときは止めます
+      - 「形が違う」は厳密に判定します（PR #140 gate 1 回目の指摘 1）。`mode`・`configured_mode`（`codex_only` であること）・`fallback_since`・`refused_since`・`codex.codex_disabled_reason`・`codex.quota_hold_until`・`codex.inflight_runs` のどれかが無い、または型が違えば兆候です。`mode` が `codex` 以外のときも兆候です
   - 兆候を見つけたら、実行中の測定を止め（codex exec は kill され、測定用 state DB に `aborted:cancelled` が残ります）、`$S0_WORK/data/s0-halted.json` を書きます。それ以降の起動はすべて断ります。プロセスを再起動しても、このファイルがある間は断ります。
+  - streaming の実行も、chunk の合間（受け手が次の chunk を待っていない間）を含めて、実行が終わるまで止める対象です（PR #140 gate 1 回目の指摘 2）。
+  - 停止ファイルが書けなかった場合（ディスクが一杯など）にも再起動で止まるように、もう 1 つ記録を持ちます（PR #140 gate 1 回目の指摘 3）。プロセスは最初の起動の前に `$S0_WORK/data/s0-halted.json.session` を書いて fsync し、書けなければ起動しません。このファイルは、兆候で止まらずに正常に終了したときにだけ消えます。起動時にこのファイルが残っていれば（兆候で止まった、停止ファイルが書けなかった、異常終了した）、止まった状態で始まります。再開するときは、決まったあとで人がこの 2 つのファイルを消します。
   - これは時間の上限ではありません。実行にかかった時間は見ません。
   - 止めたあと、残りの測定を再開するかどうかは、このスレッドで決めます。再開するときは、決まったあとで人が停止ファイルを消します。
 
@@ -109,13 +112,13 @@ systemctl start lexora-s0-teardown.timer
   2. `systemctl list-timers lexora-s0-teardown.timer` の NEXT が、書いた T0＋44 時間と一致する
   3. `systemd-analyze verify /etc/systemd/system/lexora-s0-teardown.{service,timer}` がエラーを出さない
 
-`lexora-s0-teardown` は `tools/s0_teardown.py` を `/usr/local/libexec/lexora-s0-teardown` に置いたものです（標準ライブラリだけで動きます）。unit ファイルは `deploy/s0/` にあり、`<...>` を埋めてから置きます。script は手順 1〜5 をこの順にすべて実行し（前の手順が失敗しても、認証情報を消す手順 3 まで必ず進みます）、どれかの確認に失敗したら非 0 で終わります。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。`tests/test_s0_teardown.py` で固定しています。中身は次のとおりです。
+`lexora-s0-teardown` は `tools/s0_teardown.py` を `/usr/local/libexec/lexora-s0-teardown` に置いたものです（標準ライブラリだけで動きます。手順 4 の本番設定の確認だけは、unit の `PROD_PYTHON` に書いた本番の virtualenv の python で `lexora.s0.verify_production` を動かします）。unit ファイルは `deploy/s0/` にあり、`<...>` を埋めてから置きます。script は手順 1〜5 をこの順にすべて実行し（前の手順が失敗しても、認証情報を消す手順 3 まで必ず進みます）、どれかの確認に失敗したら非 0 で終わります。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。`tests/test_s0_teardown.py` で固定しています。中身は次のとおりです。
 
 1. `systemctl stop lexora-s0`（unit が無ければそのまま進む）。`CODEX_HOME=$S0_HOME` を持つプロセスが無いことと、測定用ポートで待ち受けが無いことを確かめる
 2. service user で `CODEX_HOME=$S0_HOME codex logout`（失敗しても 3 に進む。トークンの実体は 3 で消える）
 3. `$S0_HOME` を消し、残っていないことを確かめる（名前に `codex-home-s0` を含まない path は消さずに失敗にする）
-4. `$S0_WORK/config/lexora_config.yaml`（測定用 config）を消し、本番 config と本番の環境ファイルに `tool_relay: true` が無いことを確かめる。測定の記録（`$S0_WORK/data/`）は残す
-5. 本番 config と本番の環境ファイルに `s0-measure`・`codex-home-s0`・`s0_guard`・`progress_silence_s` が無いことを確かめる
+4. `$S0_WORK/config/lexora_config.yaml`（測定用 config）を消す。測定の記録（`$S0_WORK/data/`）は残す。そのあと、本番の**実際に効く設定**を確かめる（PR #140 gate 1 回目の指摘 5）。本番 config を、本番の環境ファイルを適用したうえで、アプリ自身の loader（`create_settings`）で読み、どの codex backend も `tool_relay` が off で `progress_silence_s` が無いこと、`s0-measure` tier も `s0_guard` も測定用 `codex_home` も無いことを確かめる。YAML の書き方（`!!bool true`、`True`、flow mapping）や環境変数に左右されません。loader が読めない・断る場合も失敗です。環境ファイルの値は argv に載せず、検査側が自分で読みます
+5. 文字列での二重の確認：本番 config と本番の環境ファイルに `s0-measure`・`codex-home-s0`・`s0_guard`・`progress_silence_s` が無いことを確かめる。本番 config や、指定した環境ファイルのどれかが読めない（無い、ディレクトリ、UTF-8 でない）場合は、飛ばさずに失敗にする（PR #140 gate 1 回目の指摘 4）。この場合も手順 1〜4 は実行済みです
 
 結果は `/var/log/lexora-s0-teardown.log` に残ります。手で撤去を済ませた場合も、timer は止めずに発火させます。timer が発火してログで手順 1〜5 の成功を確かめたあとで、2 つの unit を disable して unit ファイルを外します（手順 8 の報告に含めます）。測定用 unit の `RuntimeMaxSec` は、これとは別の二重の止め具として残します。
 
@@ -134,7 +137,7 @@ systemctl start lexora-s0-teardown.timer
    - 期限を確実に守るため、unit は `RuntimeMaxSec`（ログイン時刻から 48 時間に届く値）を付けて起動します。これは測定用プロセス全体の期限で、1 回の codex の実行の上限（§7.4、goal で別に判断）とは別のものです。
 2. **測定用 `CODEX_HOME` で logout する。** `CODEX_HOME=$S0_HOME codex logout`
 3. **`codex_home` を消して、消えたことを確かめる。** `rm -rf $S0_HOME` のあと `test ! -e $S0_HOME`。
-4. **flag を off にする。** 測定用 config を消し、`tool_relay` が on の tier がどの config にも無いことを確かめる。
+4. **flag を off にする。** 測定用 config を消し、本番の実際に効く設定（アプリの loader で読んだもの）で `tool_relay` が off であることを確かめる。
 5. **本番 config に測定用 tier が無いことを確かめる。** 本番の `config/lexora_config.yaml` と、本番サービスの環境に、測定用 tier の名前が無いこと。
 6. **本番がまだ通ることを確かめる。** 本番の `codex_home` で `verify_codex` を通す。
 7. **サーバ側の session を失効させる（人の作業）。** `codex logout` がサーバ側の session を消したかは、こちらから確かめられません（msg-1350 §3）。そのため、Takahito が OpenAI のアカウント画面で、測定用ログインの session を失効させます。

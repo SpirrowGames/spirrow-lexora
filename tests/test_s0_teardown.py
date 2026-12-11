@@ -45,9 +45,13 @@ class Host:
         self.proc.mkdir()
         self.commands: list[list[str]] = []
         self.listening = False
+        #: Exit status the fake ``verify_production`` returns.
+        self.verify_status = 0
 
     def runner(self, argv: Sequence[str]) -> int:
         self.commands.append(list(argv))
+        if "lexora.s0.verify_production" in argv:
+            return self.verify_status
         if argv[:2] == ["systemctl", "stop"]:
             for pid in list(self.proc.iterdir()):
                 for f in pid.iterdir():
@@ -67,6 +71,7 @@ class Host:
             s0_work=self.s0_work,
             service_user="lexora",
             prod_config=self.prod_config,
+            prod_python="/srv/lexora/.venv/bin/python",
             prod_env_files=[self.env_file],
             proc_root=self.proc,
             runner=self.runner,
@@ -141,7 +146,7 @@ def test_refuses_to_delete_a_home_without_the_marker(host: Host, tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    "line", ["        tool_relay: true\n", "    s0-measure:\n", "        codex_home: /srv/lexora/codex-home-s0\n"]
+    "line", ["    s0-measure:\n", "        codex_home: /srv/lexora/codex-home-s0\n", "s0_guard:\n"]
 )
 def test_production_config_with_measurement_traces_fails(host: Host, line: str) -> None:
     host.prod_config.write_text(host.prod_config.read_text(encoding="utf-8") + line, encoding="utf-8")
@@ -158,13 +163,71 @@ def test_unreadable_production_config_fails(host: Host) -> None:
     assert host.teardown().run() == 1
 
 
+def test_effective_config_trace_fails(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    """PR #140 gate round 1 objection 5: the relay check is the application
+    loader's (``lexora.s0.verify_production``), and a non-zero exit -- a
+    trace, or "could not verify" -- fails the step, while the credential
+    still goes."""
+    for status in (1, 2):
+        host.verify_status = status
+        assert host.teardown().run() == 1
+        assert "step 4: FAILED" in capsys.readouterr().out
+    assert not host.s0_home.exists()
+
+
+def test_verify_runs_the_production_loader_with_env_files_by_path(host: Host) -> None:
+    host.env_file.write_text("SECRET_API_KEY=do-not-put-me-in-argv\n", encoding="utf-8")
+    host.teardown().run()
+    verify = [c for c in host.commands if "lexora.s0.verify_production" in c]
+    assert verify, host.commands
+    argv = verify[0]
+    assert argv[:4] == ["/srv/lexora/.venv/bin/python", "-I", "-m", "lexora.s0.verify_production"]
+    assert ["--config", str(host.prod_config)] == argv[4:6]
+    assert ["--env-file", str(host.env_file)] == argv[6:8]
+    assert ["--tier", "s0-measure"] == argv[8:10]
+    assert not any("do-not-put-me-in-argv" in a for c in host.commands for a in c)
+
+
+@pytest.mark.parametrize("which", ["config_dir", "env_missing", "env_dir", "env_not_utf8"])
+def test_unreadable_required_file_fails_but_teardown_continues(
+    host: Host, which: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR #140 gate round 1 objection 4: an existing production config that
+    cannot be read, or a configured environment file that is missing or
+    unreadable, fails step 5 instead of being skipped; steps 1-4 still run."""
+    if which == "config_dir":
+        host.prod_config.unlink()
+        host.prod_config.mkdir()  # exists, cannot be read as a file
+    elif which == "env_missing":
+        host.env_file.unlink()
+    elif which == "env_dir":
+        host.env_file.unlink()
+        host.env_file.mkdir()
+    else:
+        host.env_file.write_bytes(b"\xff\xfe\x00bad")
+    assert host.teardown().run() == 1
+    out = capsys.readouterr().out
+    assert "step 5: FAILED" in out
+    assert "all ok" not in out
+    assert not host.s0_home.exists()
+    assert not (host.s0_work / "config" / "lexora_config.yaml").exists()
+
+
 def test_from_env_requires_settings() -> None:
     with pytest.raises(SystemExit):
         td.Teardown.from_env({"S0_HOME": "/srv/lexora/codex-home-s0"})
     with pytest.raises(SystemExit):
         td.Teardown.from_env(
-            {"S0_HOME": "/", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x"}
+            {"S0_HOME": "/", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x", "PROD_PYTHON": "/p"}
         )
+    with pytest.raises(SystemExit):  # PROD_PYTHON is required (steps 4-5 need the loader)
+        td.Teardown.from_env(
+            {"S0_HOME": "/srv/codex-home-s0", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x"}
+        )
+    ok = td.Teardown.from_env(
+        {"S0_HOME": "/srv/codex-home-s0", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x", "PROD_PYTHON": "/p"}
+    )
+    assert ok.prod_python == "/p"
 
 
 def test_units_run_the_teardown_on_boot_and_from_the_timer() -> None:
@@ -173,7 +236,7 @@ def test_units_run_the_teardown_on_boot_and_from_the_timer() -> None:
     assert "Type=oneshot" in service
     assert "WantedBy=multi-user.target" in service
     assert "/usr/local/libexec/lexora-s0-teardown" in service
-    for key in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG"):
+    for key in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG", "PROD_PYTHON"):
         assert f"Environment={key}=" in service
     assert "Persistent=true" in timer
     assert "Unit=lexora-s0-teardown.service" in timer

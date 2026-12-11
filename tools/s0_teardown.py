@@ -23,6 +23,10 @@ Settings come from the environment (the unit sets them):
   S0_TIER            measurement tier name (default s0-measure)
   PROD_CONFIG        production lexora_config.yaml (required)
   PROD_ENV_FILES     ':'-separated production environment files (optional)
+  PROD_PYTHON        the production virtualenv's python (required): steps 4-5
+                     run ``lexora.s0.verify_production`` with it, so the
+                     effective settings are checked by the application's
+                     own loader (PR #140 gate round 1 objection 5)
   CODEX_BIN          codex executable (default codex)
 
 Pinned by ``tests/test_s0_teardown.py``.
@@ -71,6 +75,7 @@ class Teardown:
     s0_work: Path
     service_user: str
     prod_config: Path
+    prod_python: str
     prod_env_files: list[Path] = field(default_factory=list)
     port: int = 8111
     unit: str = "lexora-s0"
@@ -82,7 +87,7 @@ class Teardown:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Teardown":
-        missing = [k for k in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG") if not env.get(k)]
+        missing = [k for k in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG", "PROD_PYTHON") if not env.get(k)]
         if missing:
             raise SystemExit(f"lexora-s0-teardown: missing settings {missing}")
         for key in ("S0_HOME", "S0_WORK"):
@@ -93,6 +98,7 @@ class Teardown:
             s0_work=Path(env["S0_WORK"]),
             service_user=env["S0_SERVICE_USER"],
             prod_config=Path(env["PROD_CONFIG"]),
+            prod_python=env["PROD_PYTHON"],
             prod_env_files=[Path(p) for p in env.get("PROD_ENV_FILES", "").split(":") if p],
             port=int(env.get("S0_PORT", "8111")),
             unit=env.get("S0_UNIT", "lexora-s0"),
@@ -160,6 +166,25 @@ class Teardown:
 
     # ---- step 4: flag off: remove the measurement config -------------------
 
+    def verify_production(self) -> str | None:
+        """Production's effective settings, through the application loader.
+
+        ``tool_relay`` / ``progress_silence_s`` off, no S0 tier, no
+        ``s0_guard``, no measurement codex_home -- however the YAML or an
+        environment file spells them. Any exit other than 0 (a trace, or
+        the check could not be made) fails the step. Pinned by
+        ``tests/test_s0_teardown.py::test_effective_config_trace_fails`` and
+        ``tests/test_s0_verify_production.py``.
+        """
+        argv = [self.prod_python, "-I", "-m", "lexora.s0.verify_production", "--config", str(self.prod_config)]
+        for path in self.prod_env_files:
+            argv += ["--env-file", str(path)]
+        argv += ["--tier", self.tier]
+        status = self.runner(argv)
+        if status != 0:
+            return f"production effective settings not verified clean (verify_production exited {status})"
+        return None
+
     def step4(self) -> str | None:
         config = self.s0_work / "config" / "lexora_config.yaml"
         if config.exists():
@@ -169,24 +194,29 @@ class Teardown:
                 return f"could not remove {config}: {exc}"
         if config.exists():
             return f"{config} still exists"
-        for path in (self.prod_config, *self.prod_env_files):
-            text = _read(path)
-            if text is not None and _relay_on(text):
-                return f"{path} still turns tool_relay on"
-        return None
+        return self.verify_production()
 
     # ---- step 5: production has no measurement tier ------------------------
 
     def step5(self) -> str | None:
-        if not self.prod_config.is_file():
-            return f"production config {self.prod_config} is not readable"
+        """Text search for measurement names, as a second net under step 4.
+
+        Every file must be read: a production config or a configured
+        environment file that cannot be read fails the step (PR #140 gate
+        round 1 objection 4). Pinned by
+        ``tests/test_s0_teardown.py::test_unreadable_required_file_fails_but_teardown_continues``.
+        """
+        unreadable: list[str] = []
         for path in (self.prod_config, *self.prod_env_files):
             text = _read(path)
             if text is None:
+                unreadable.append(str(path))
                 continue
             for needle in (self.tier, S0_HOME_MARKER, "s0_guard", "progress_silence_s"):
                 if needle in text:
                     return f"{path} mentions {needle!r}"
+        if unreadable:
+            return f"could not read {unreadable}"
         return None
 
     def run(self) -> int:
@@ -208,17 +238,8 @@ class Teardown:
 def _read(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
-
-
-def _relay_on(text: str) -> bool:
-    """A ``tool_relay: true`` line, ignoring comments and spacing."""
-    for line in text.splitlines():
-        body = line.split("#", 1)[0].strip().replace(" ", "").lower()
-        if body in ("tool_relay:true", "tool_relay:yes", "tool_relay:on"):
-            return True
-    return False
 
 
 def main() -> int:

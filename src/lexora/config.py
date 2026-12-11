@@ -942,8 +942,10 @@ class S0GuardSettings(BaseModel):
     halt_file: str = Field(
         description=(
             "File written when the guard trips. While it exists the measurement "
-            "process refuses every launch, across restarts too. Removing it is a "
-            "human decision in the thread (resume or not)."
+            "process refuses every launch, across restarts too. A second file, "
+            "<halt_file>.session, is written before the first launch and removed only "
+            "by a clean stop that never tripped; a start that finds it also refuses "
+            "every launch. Removing either is a human decision in the thread (resume or not)."
         ),
     )
 

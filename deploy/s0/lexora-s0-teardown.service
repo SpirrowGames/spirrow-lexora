@@ -17,6 +17,7 @@ Environment=S0_UNIT=lexora-s0
 Environment=S0_TIER=s0-measure
 Environment=PROD_CONFIG=<the production config/lexora_config.yaml>
 Environment=PROD_ENV_FILES=<the production unit's EnvironmentFile paths, ':'-separated>
+Environment=PROD_PYTHON=<the production virtualenv's python, e.g. <prod checkout>/.venv/bin/python>
 Environment=CODEX_BIN=<the codex executable the production config uses>
 ExecStart=/bin/sh -c '/usr/bin/python3 /usr/local/libexec/lexora-s0-teardown >> /var/log/lexora-s0-teardown.log 2>&1'
 
