@@ -67,6 +67,7 @@ routing:
           - "features.apps=false"
           - "features.plugins=false"
           - 'web_search="disabled"'
+          - "features.image_generation=false"
         state_db_path: "data/codex-s0.db"
         data_controls_file: "data/codex_data_controls-s0.yaml"
         tool_relay: true

@@ -86,8 +86,16 @@ def test_hosted_web_search_is_turned_off() -> None:
     """Violation 1191 (2026-11-10): codex used the hosted ``web_search`` tool in production,
     which the mock-based verification cannot surface. It is off by CLI override, kept
     apart from the ``features.*`` flags (a separate setting family)."""
-    assert HOSTED_TOOL_OVERRIDES == ('web_search="disabled"',)
+    assert HOSTED_TOOL_OVERRIDES[0] == 'web_search="disabled"'
     assert "web_search" in TOOL_DISABLE_OVERRIDE_KEYS
+
+
+def test_hosted_image_generation_is_turned_off() -> None:
+    """codex-cli 0.177.x with the built-in provider and a ChatGPT login declares
+    ``image_gen.imagegen`` in an ``additional_tools`` item (measured 2026-12-13);
+    the mock-based verification cannot surface it."""
+    assert HOSTED_TOOL_OVERRIDES == ('web_search="disabled"', "features.image_generation=false")
+    assert "features.image_generation" in TOOL_DISABLE_OVERRIDE_KEYS
 
 
 # --------------------------------------------------------------------------
@@ -106,13 +114,23 @@ def test_web_search_disabled_and_live_together_is_refused() -> None:
     assert problems == ["web_search: appears 2 times"]
 
 
+#: Every protected override except ``web_search``: the web_search tests below
+#: vary that one key and keep the rest in place.
+_ALL_BUT_WEB_SEARCH = [o for o in PROTECTED_TOOL_OVERRIDES if not o.startswith("web_search")]
+
+
 def test_web_search_live_alone_is_refused() -> None:
-    overrides = [*TOOL_DISABLE_FEATURE_OVERRIDES, 'web_search="live"']
+    overrides = [*_ALL_BUT_WEB_SEARCH, 'web_search="live"']
     assert protected_override_problems(overrides) == ["web_search: value 'live', expected 'disabled'"]
 
 
 def test_missing_protected_key_is_refused() -> None:
-    assert protected_override_problems(list(TOOL_DISABLE_FEATURE_OVERRIDES)) == ["web_search: missing"]
+    assert protected_override_problems(list(_ALL_BUT_WEB_SEARCH)) == ["web_search: missing"]
+
+
+def test_missing_image_generation_is_refused() -> None:
+    overrides = [o for o in PROTECTED_TOOL_OVERRIDES if not o.startswith("features.image_generation")]
+    assert protected_override_problems(overrides) == ["features.image_generation: missing"]
 
 
 def test_duplicated_feature_key_set_true_is_refused() -> None:
@@ -133,7 +151,7 @@ def test_surrounding_whitespace_still_counts_as_the_same_key() -> None:
 def test_differently_cased_key_does_not_count_as_the_protected_entry() -> None:
     """PR-gate on lexora#117: TOML keys are case-sensitive, so
     ``Web_Search="disabled"`` does not set ``web_search`` and must not pass."""
-    overrides = [*TOOL_DISABLE_FEATURE_OVERRIDES, 'Web_Search="disabled"']
+    overrides = [*_ALL_BUT_WEB_SEARCH, 'Web_Search="disabled"']
     assert protected_override_problems(overrides) == [
         "web_search: alternative spelling 'Web_Search' refused (keys are case-sensitive)",
         "web_search: missing",

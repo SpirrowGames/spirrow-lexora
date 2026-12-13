@@ -174,9 +174,25 @@ TOOL_DISABLE_FEATURE_OVERRIDES: tuple[str, ...] = (
 #:   ``codex -c web_search="disabled" features list`` loads, a bogus value
 #:   fails to load the config).
 #:
+#: * ``features.image_generation=false`` -- added 2026-12-13 for codex-cli
+#:   0.177.x. With the built-in ``openai`` provider and the ChatGPT login,
+#:   0.177.4 puts an ``additional_tools`` input item declaring
+#:   ``image_gen.imagegen`` (which takes local image paths) in front of every
+#:   request, for gpt-6.1-sol and gpt-6.3-astra alike; 0.160.0 never did. The
+#:   custom-provider mock never sees it, so ``verify_codex`` passed while a
+#:   production smoke run's rollout recorded it. Measured by pointing the
+#:   built-in provider at a loopback mock (``openai_base_url``) with the
+#:   logged-in ``CODEX_HOME`` and reading the (zstd) request body: without this
+#:   flag and ``web_search="disabled"`` the request declares ``web.run`` and
+#:   ``image_gen.imagegen``; with both, no tool at all (top-level ``tools``
+#:   empty, no ``additional_tools`` item). A real call with the flag recorded no
+#:   ``additional_tools`` item either. ``image_generation`` is a ``features.*``
+#:   flag but listed here because, like ``web_search``, only the real provider
+#:   brings it.
+#:
 #: This list holds the hosted tools we KNOW of. A hosted tool a later CLI
 #: adds is not in it; only the runtime latch catches that (RUNBOOK §11).
-HOSTED_TOOL_OVERRIDES: tuple[str, ...] = ('web_search="disabled"',)
+HOSTED_TOOL_OVERRIDES: tuple[str, ...] = ('web_search="disabled"', "features.image_generation=false")
 
 #: Every override whose value is protected: ``protected_override_problems``
 #: requires each key to appear in ``cli_overrides`` exactly once with exactly
