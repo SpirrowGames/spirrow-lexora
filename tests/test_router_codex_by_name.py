@@ -2,7 +2,7 @@
 (T-naysayer-tool-roundtrip-s0 msg-1376 / msg-1404 / msg-1405).
 
 Tier ingress (``apply_ingress``) looks the request up by the tier name, so a
-request that named the concrete codex model (``gpt-6.1-sol``) instead of a
+request that named the concrete codex model (``gpt-6.3-astra``) instead of a
 tier reached the codex backend without redaction. Decided
 ([security-tighten], msg-1404): refuse it with a 4xx before any backend is
 called, and do not silently re-read it as a tier. Tier requests keep
@@ -42,7 +42,7 @@ from tests.api.test_trace_id import ALL_ROUTES, _backend
 ROOT = Path(__file__).resolve().parent.parent
 PRODUCTION = ROOT / "config" / "lexora_config.yaml"
 MEASUREMENT = ROOT / "config" / "s0_measurement.yaml"
-CODEX_MODEL = "gpt-6.1-sol"
+CODEX_MODEL = "gpt-6.3-astra"
 SECRET = "sk-proj-abcdefghij1234567890KLMNOP"
 #: (config, the tier that reaches codex there)
 CONFIGS = [

@@ -501,7 +501,7 @@ class TestClearViolationCli:
             "  backends:\n"
             "    codex:\n"
             "      type: codex\n"
-            "      models: [gpt-6.1-sol]\n"
+            "      models: [gpt-6.3-astra]\n"
             "      codex:\n"
             f"        codex_home: {(tmp_path / 'home').as_posix()}\n"
             f"        state_db_path: {(tmp_path / 'codex.db').as_posix()}\n",

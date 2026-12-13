@@ -65,7 +65,7 @@ routing:
     # (codex 主・Gemini fallback) → 本変更。
     naysayer:
       backend: "naysayer-codex"
-      model: "gpt-6.1-sol"
+      model: "gpt-6.3-astra"
       redact: true
       description: "naysayer (codex のみ。codex が答えられない時は断り、他のモデルには回さない)"
     # frontier: heavy とは別に「一番賢い有料モデル」の入口を独立させる
@@ -172,9 +172,9 @@ routing:
       type: "codex"
       health_check: false
       models:
-        - name: "gpt-6.1-sol"
+        - name: "gpt-6.3-astra"
           capabilities: ["reasoning", "analysis", "general"]
-          description: "OpenAI gpt-6.1-sol via Codex CLI (ChatGPT Pro, naysayer-codex 経由で naysayer ティアの回答者)"
+          description: "OpenAI gpt-6.3-astra via Codex CLI (ChatGPT Pro, naysayer-codex 経由で naysayer ティアの回答者)"
       codex:
         codex_home: "/srv/lexora/codex-home"
         max_concurrency: 1
@@ -205,6 +205,10 @@ routing:
           # 2026-11-10 violation 1191: codex が hosted の web_search を使った。
           # web_search は features.* とは別の設定で、既定のままだった (backends/codex.py)。
           - 'web_search="disabled"'
+          # 2026-12-13 codex-cli 0.177.x: 本物の provider + ChatGPT ログインだと
+          # image_gen.imagegen (ローカル画像のパスを受け取る) が毎回宣言される。
+          # mock を使う verify_codex には見えない (backends/codex.py HOSTED_TOOL_OVERRIDES)。
+          - "features.image_generation=false"
 
     # naysayer ティアの実体 (T-naysayer-codex-backend msg-687 E)。
     # mode: codex_only (2026-11-10, Takahito 判断) — codex が答え、codex が閉じている・

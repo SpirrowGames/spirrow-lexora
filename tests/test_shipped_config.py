@@ -203,7 +203,7 @@ async def test_shipped_listing_is_the_tiers_plus_the_declared_concrete_names() -
     listing = await router.list_all_models()
     ids = [m["id"] for m in listing["data"]]
     assert ids == [
-        # codex's `gpt-6.1-sol` is not listed: a concrete name behind a
+        # codex's `gpt-6.3-astra` is not listed: a concrete name behind a
         # codex chain is not routable by name, because only a tier applies
         # redaction (T-naysayer-tool-roundtrip-s0 msg-1404). The naysayer
         # tier still reaches it through `naysayer-codex`.
