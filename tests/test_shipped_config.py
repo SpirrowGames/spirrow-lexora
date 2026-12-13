@@ -208,7 +208,7 @@ async def test_shipped_listing_is_the_tiers_plus_the_declared_concrete_names() -
         # declared, so routable by name; the verify gate refuses every
         # request until it is opened. `gemini-3.1-pro-preview` and the
         # `naysayer-gemini` tier left with the gemini backend (2026-11-10).
-        "gpt-6.1-sol",
+        "gpt-6.3-astra",
         "claude-code-opus",
         "claude-code-sonnet",
         "claude-sonnet-4-20250514",

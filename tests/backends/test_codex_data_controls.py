@@ -217,7 +217,7 @@ class TestGate:
             "codex",
             BackendSettings(
                 type="codex",
-                models=["gpt-6.1-sol"],
+                models=["gpt-6.3-astra"],
                 codex={
                     "codex_home": str(tmp_path / "home"),
                     "state_db_path": str(tmp_path / "codex.db"),

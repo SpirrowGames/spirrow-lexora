@@ -140,6 +140,14 @@ MODEL_CATALOG_OVERRIDE_KEY = "model_catalog_json"
 #: Each of the others was dropped in turn and its tools came back, so none
 #: is redundant. ``features.unified_exec`` and ``features.sleep_tool`` were
 #: measured redundant and are not set.
+#:
+#: Re-measured 2026-12-13 on codex-cli 0.177.4 (and 0.177.3) with
+#: gpt-6.3-astra, the same way but with an empty ``CODEX_HOME`` only (the
+#: logged-in one is measured by ``verify_codex`` V-2/3 at cutover): without
+#: the flags and catalog edits the first request declares ``exec``, ``wait``,
+#: ``request_user_input_async``, ``send_message_to_user_async``,
+#: ``list_agent_models``, ``clock.sleep`` and ``collaboration.*``; with them,
+#: none. The drop-one-at-a-time check was not repeated on 0.177.x.
 TOOL_DISABLE_FEATURE_OVERRIDES: tuple[str, ...] = (
     "features.shell_tool=false",
     "features.view_image=false",
@@ -166,9 +174,25 @@ TOOL_DISABLE_FEATURE_OVERRIDES: tuple[str, ...] = (
 #:   ``codex -c web_search="disabled" features list`` loads, a bogus value
 #:   fails to load the config).
 #:
+#: * ``features.image_generation=false`` -- added 2026-12-13 for codex-cli
+#:   0.177.x. With the built-in ``openai`` provider and the ChatGPT login,
+#:   0.177.4 puts an ``additional_tools`` input item declaring
+#:   ``image_gen.imagegen`` (which takes local image paths) in front of every
+#:   request, for gpt-6.1-sol and gpt-6.3-astra alike; 0.160.0 never did. The
+#:   custom-provider mock never sees it, so ``verify_codex`` passed while a
+#:   production smoke run's rollout recorded it. Measured by pointing the
+#:   built-in provider at a loopback mock (``openai_base_url``) with the
+#:   logged-in ``CODEX_HOME`` and reading the (zstd) request body: without this
+#:   flag and ``web_search="disabled"`` the request declares ``web.run`` and
+#:   ``image_gen.imagegen``; with both, no tool at all (top-level ``tools``
+#:   empty, no ``additional_tools`` item). A real call with the flag recorded no
+#:   ``additional_tools`` item either. ``image_generation`` is a ``features.*``
+#:   flag but listed here because, like ``web_search``, only the real provider
+#:   brings it.
+#:
 #: This list holds the hosted tools we KNOW of. A hosted tool a later CLI
 #: adds is not in it; only the runtime latch catches that (RUNBOOK §11).
-HOSTED_TOOL_OVERRIDES: tuple[str, ...] = ('web_search="disabled"',)
+HOSTED_TOOL_OVERRIDES: tuple[str, ...] = ('web_search="disabled"', "features.image_generation=false")
 
 #: Every override whose value is protected: ``protected_override_problems``
 #: requires each key to appear in ``cli_overrides`` exactly once with exactly
@@ -346,16 +370,23 @@ class CodexModelPin:
 
 
 #: Read, not inferred, from the public openai/codex repository:
-#:   tag   rust-v0.160.0 (tag object 79b1b666f2e8551f8abbbca34957227f67f3f553,
-#:         commit a956835d020762cb2b570053af06f643a11c0ecc)
+#:   tag   rust-v0.177.4 (tag object 14cc20e95e9a22439fdd9a5ae1a52a6b3269263e,
+#:         commit 50c90d2e9294930c2a5ee77eb106498f1e2a096e)
 #:   file  codex-rs/models-manager/models.json
-#:   blob  77e0389c56000ca19df5029278c30c3e9528af51
-#: Entry ``"slug": "gpt-6.1-sol"`` (``"priority": 1``):
-#: ``"context_window": 272000``, ``"max_context_window": 872000``.
+#:   blob  4a770ec93bc3850a64b7335cd47bcae47e129a5e
+#: Entry ``"slug": "gpt-6.3-astra"`` (``"priority": 1``):
+#: ``"context_window": 272000``, ``"max_context_window": 872000``,
+#: ``"minimal_client_version": "0.177.0"`` -- codex-cli 0.160.0 does not list
+#: the model, so ``lexora.tools.codex_catalog`` refuses on it (0 entries).
+#: ``"available_in_plans"`` includes ``prolite`` and ``pro``.
+#: The ``codex debug models`` entry of codex-cli 0.177.3 / 0.177.4 carries the
+#: same two windows (checked 2026-12-13).
+#: Before 2026-12-13: gpt-6.1-sol, read at rust-v0.160.0 (blob
+#: 77e0389c56000ca19df5029278c30c3e9528af51), same two windows.
 #: Change the config's model only together with a new read of this entry:
 #: ``factory.create_backend`` refuses a codex backend whose model differs.
 CODEX_MODEL_PIN = CodexModelPin(
-    model="gpt-6.1-sol",
+    model="gpt-6.3-astra",
     context_window=272000,
     max_context_window=872000,
     max_output_tokens=None,

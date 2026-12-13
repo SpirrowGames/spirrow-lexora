@@ -694,7 +694,7 @@ class TestExpiringNamesTheMode:
 
 class TestModelPin:
     def test_pin_values(self) -> None:
-        assert CODEX_MODEL_PIN.model == "gpt-6.1-sol"
+        assert CODEX_MODEL_PIN.model == "gpt-6.3-astra"
         assert (CODEX_MODEL_PIN.context_window, CODEX_MODEL_PIN.max_context_window) == (272000, 872000)
         assert CODEX_MODEL_PIN.max_output_tokens is None  # not in the catalog; not guessed
 
