@@ -89,7 +89,11 @@ sending ``exec`` JavaScript such as ``await tools.exec_command({cmd: ...})``.
 scripted call into a ``custom_tool_call`` of ``exec``. Measured on the
 control run: a nested ``exec_command`` emits ``item.started`` and
 ``item.completed`` of type ``command_execution`` on ``--json``, and its
-result comes back as a ``custom_tool_call_output``.
+result comes back as a ``custom_tool_call_output``. Re-checked 2026-12-13 on codex-cli 0.177.4 with
+gpt-6.3-astra (empty ``CODEX_HOME``, loopback mock): the same shape --
+``exec`` inside an ``additional_tools`` input item, ``exec_command`` among its
+nested declarations -- so ``discover_tools`` finds ``exec_command`` on the
+control and ``declared_tools`` is empty under the production overrides.
 
 **V-1/protected_override:<key> (static, T-incident-codex-web-search-2026-11-10
 D-2).** Every protected tool override (``PROTECTED_TOOL_OVERRIDES``: the

@@ -159,6 +159,8 @@ UNPREFIXED_ENV: dict[str, str] = {
     "RO_BINDS": '["/env"]',
     "CLI_OVERRIDES": '["x=y"]',
     "MAX_CONCURRENCY": "77",
+    "TOOL_RELAY": "true",
+    "PROGRESS_SILENCE_S": "5",
     "STATE_DB_PATH": "/env/state.db",
     "DATA_CONTROLS_FILE": "/env/dc.json",
     "PRIMARY": "jev",
@@ -166,6 +168,11 @@ UNPREFIXED_ENV: dict[str, str] = {
     "TIMEOUT_MS": "1234",
     "JEV_MODEL": "hijack",
     "LOG_PATH": "/env/decisions.db",
+    # S0GuardSettings (T-naysayer-tool-roundtrip-s0)
+    "PRODUCTION_STATUS_URL": "http://127.0.0.1:1/v1/naysayer/status",
+    "POLL_INTERVAL_S": "7",
+    "PROBE_TIMEOUT_S": "7",
+    "HALT_FILE": "/env/halt.json",
 }
 
 #: Path (a): every section present, each with most fields left out. Backend

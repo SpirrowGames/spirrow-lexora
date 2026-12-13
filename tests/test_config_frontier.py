@@ -58,7 +58,7 @@ class TestNaysayerRouteInvariance:
 
     def test_shipped_config_naysayer_model_is_the_codex_model(self) -> None:
         settings = create_settings(REPO_CONFIG)
-        assert settings.routing.tiers["naysayer"].model == "gpt-6.1-sol"
+        assert settings.routing.tiers["naysayer"].model == "gpt-6.3-astra"
 
     def test_router_resolves_naysayer_to_the_codex_wrapper(self) -> None:
         """End-to-end: BackendRouter built from the shipped config with the
@@ -73,7 +73,7 @@ class TestNaysayerRouteInvariance:
         )
         try:
             assert router.get_backend_name_for_model("naysayer") == "naysayer-codex"
-            assert router.resolve_model("naysayer") == "gpt-6.1-sol"
+            assert router.resolve_model("naysayer") == "gpt-6.3-astra"
             with pytest.raises(ModelNotFoundError):
                 router.get_backend_for_model("naysayer-gemini")
             with pytest.raises(ModelNotFoundError):
@@ -91,7 +91,7 @@ class TestNaysayerRouteInvariance:
         monkeypatch.setenv("LEXORA_FRONTIER_MODEL", "claude-opus-5-20260601")
         settings = create_settings(REPO_CONFIG)
         assert settings.routing.tiers["naysayer"].backend == "naysayer-codex"
-        assert settings.routing.tiers["naysayer"].model == "gpt-6.1-sol"
+        assert settings.routing.tiers["naysayer"].model == "gpt-6.3-astra"
 
 
 class TestFrontierTierConfig:

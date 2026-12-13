@@ -36,7 +36,7 @@ def _codex_backends(settings):
 
 def _write_config(tmp_path: Path, *, codex: bool) -> Path:
     backend = (
-        '    c:\n      type: "codex"\n      models:\n        - name: "gpt-6.1-sol"\n'
+        '    c:\n      type: "codex"\n      models:\n        - name: "gpt-6.3-astra"\n'
         '      codex:\n        codex_home: "/srv/lexora/codex-home"\n'
         '        ro_binds: ["/opt/codex"]\n'
         if codex

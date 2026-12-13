@@ -114,6 +114,32 @@ class TestInspectRollout:
         assert inspect_rollout(HUNG) == []
         assert inspect_rollout(ANSWERED + [""]) == []
 
+    def test_a_codex_cli_0_177_tool_free_run_is_clean(self) -> None:
+        # Record sequence of a tool-free run on codex-cli 0.177.4 / gpt-6.3-astra
+        # (measured 2026-12-13): 0.177.x adds one thread_settings_applied event.
+        run = [
+            _line("session_meta", {"model_provider": "openai", "cli_version": "0.177.4"}),
+            _line("event_msg", {"type": "task_started"}),
+            _line("response_item", {"type": "message", "role": "developer", "content": []}),
+            _line("response_item", {"type": "message", "role": "developer", "content": []}),
+            _line("response_item", {"type": "message", "role": "user", "content": []}),
+            _line("world_state", {}),
+            _line("turn_context", {"model": "gpt-6.3-astra"}),
+            _line(
+                "event_msg",
+                {"type": "thread_settings_applied", "thread_settings": {"model": "gpt-6.3-astra"}},
+            ),
+            _line("response_item", {"type": "message", "role": "user", "content": []}),
+            _line("event_msg", {"type": "item_completed", "item": {"type": "UserMessage"}}),
+            _line("world_state", {}),
+            _line("event_msg", {"type": "item_completed", "item": {"type": "AgentMessage"}}),
+            _line("response_item", {"type": "message", "role": "assistant", "content": []}),
+            _line("token_usage_record", {}),
+            _line("event_msg", {"type": "token_count"}),
+            _line("event_msg", {"type": "task_complete"}),
+        ]
+        assert inspect_rollout(run) == []
+
     @pytest.mark.parametrize(
         "line",
         [
