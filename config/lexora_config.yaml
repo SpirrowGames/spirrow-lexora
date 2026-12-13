@@ -65,7 +65,7 @@ routing:
     # (codex 主・Gemini fallback) → 本変更。
     naysayer:
       backend: "naysayer-codex"
-      model: "gpt-6.1-sol"
+      model: "gpt-6.3-astra"
       redact: true
       description: "naysayer (codex のみ。codex が答えられない時は断り、他のモデルには回さない)"
     # frontier: heavy とは別に「一番賢い有料モデル」の入口を独立させる
@@ -172,9 +172,9 @@ routing:
       type: "codex"
       health_check: false
       models:
-        - name: "gpt-6.1-sol"
+        - name: "gpt-6.3-astra"
           capabilities: ["reasoning", "analysis", "general"]
-          description: "OpenAI gpt-6.1-sol via Codex CLI (ChatGPT Pro, naysayer-codex 経由で naysayer ティアの回答者)"
+          description: "OpenAI gpt-6.3-astra via Codex CLI (ChatGPT Pro, naysayer-codex 経由で naysayer ティアの回答者)"
       codex:
         codex_home: "/srv/lexora/codex-home"
         max_concurrency: 1

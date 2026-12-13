@@ -850,7 +850,7 @@ class TestConfig:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
         settings = BackendSettings(
             type="codex",
-            models=["gpt-6.1-sol"],
+            models=["gpt-6.3-astra"],
             codex={"codex_home": str(tmp_path / "home"), "state_db_path": str(tmp_path / "codex.db"), "max_concurrency": 1},
         )
         backend = create_backend("codex_naysayer", settings)

@@ -87,10 +87,16 @@ RUN_SLACK = timedelta(seconds=10)
 VERIFY_PROVIDER = "lexora_verify"
 
 #: Record types of a tool-free production rollout (codex-cli 0.160.0, 2803 runs).
+#: ``thread_settings_applied``: added for codex-cli 0.177.x (measured 2026-12-13
+#: on 0.177.4, gpt-6.3-astra, tool-free run against a loopback mock). One per
+#: run; it records the thread's settings (model, provider, approval policy,
+#: permission profile, cwd) and runs nothing.
 ALLOWED_TOP = frozenset(
     {"session_meta", "event_msg", "response_item", "world_state", "turn_context", "token_usage_record"}
 )
-ALLOWED_EVENTS = frozenset({"task_started", "item_completed", "token_count", "task_complete"})
+ALLOWED_EVENTS = frozenset(
+    {"task_started", "item_completed", "token_count", "task_complete", "thread_settings_applied"}
+)
 ALLOWED_ITEMS = frozenset({"UserMessage", "AgentMessage", "Reasoning"})
 ALLOWED_RESPONSE_ITEMS = frozenset(
     {("message", "developer"), ("message", "user"), ("message", "assistant"), ("reasoning", None)}

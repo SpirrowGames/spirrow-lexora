@@ -140,6 +140,14 @@ MODEL_CATALOG_OVERRIDE_KEY = "model_catalog_json"
 #: Each of the others was dropped in turn and its tools came back, so none
 #: is redundant. ``features.unified_exec`` and ``features.sleep_tool`` were
 #: measured redundant and are not set.
+#:
+#: Re-measured 2026-12-13 on codex-cli 0.177.4 (and 0.177.3) with
+#: gpt-6.3-astra, the same way but with an empty ``CODEX_HOME`` only (the
+#: logged-in one is measured by ``verify_codex`` V-2/3 at cutover): without
+#: the flags and catalog edits the first request declares ``exec``, ``wait``,
+#: ``request_user_input_async``, ``send_message_to_user_async``,
+#: ``list_agent_models``, ``clock.sleep`` and ``collaboration.*``; with them,
+#: none. The drop-one-at-a-time check was not repeated on 0.177.x.
 TOOL_DISABLE_FEATURE_OVERRIDES: tuple[str, ...] = (
     "features.shell_tool=false",
     "features.view_image=false",
@@ -346,16 +354,23 @@ class CodexModelPin:
 
 
 #: Read, not inferred, from the public openai/codex repository:
-#:   tag   rust-v0.160.0 (tag object 79b1b666f2e8551f8abbbca34957227f67f3f553,
-#:         commit a956835d020762cb2b570053af06f643a11c0ecc)
+#:   tag   rust-v0.177.4 (tag object 14cc20e95e9a22439fdd9a5ae1a52a6b3269263e,
+#:         commit 50c90d2e9294930c2a5ee77eb106498f1e2a096e)
 #:   file  codex-rs/models-manager/models.json
-#:   blob  77e0389c56000ca19df5029278c30c3e9528af51
-#: Entry ``"slug": "gpt-6.1-sol"`` (``"priority": 1``):
-#: ``"context_window": 272000``, ``"max_context_window": 872000``.
+#:   blob  4a770ec93bc3850a64b7335cd47bcae47e129a5e
+#: Entry ``"slug": "gpt-6.3-astra"`` (``"priority": 1``):
+#: ``"context_window": 272000``, ``"max_context_window": 872000``,
+#: ``"minimal_client_version": "0.177.0"`` -- codex-cli 0.160.0 does not list
+#: the model, so ``lexora.tools.codex_catalog`` refuses on it (0 entries).
+#: ``"available_in_plans"`` includes ``prolite`` and ``pro``.
+#: The ``codex debug models`` entry of codex-cli 0.177.3 / 0.177.4 carries the
+#: same two windows (checked 2026-12-13).
+#: Before 2026-12-13: gpt-6.1-sol, read at rust-v0.160.0 (blob
+#: 77e0389c56000ca19df5029278c30c3e9528af51), same two windows.
 #: Change the config's model only together with a new read of this entry:
 #: ``factory.create_backend`` refuses a codex backend whose model differs.
 CODEX_MODEL_PIN = CodexModelPin(
-    model="gpt-6.1-sol",
+    model="gpt-6.3-astra",
     context_window=272000,
     max_context_window=872000,
     max_output_tokens=None,
