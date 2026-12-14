@@ -135,6 +135,14 @@ class BackendRouter:
                     if routing_settings.chain_has_codex(name):
                         # No by-name route into a codex chain: only a tier
                         # applies redaction (msg-1404 [security-tighten]).
+                        # Duplicate detection does not depend on either
+                        # index: the first pass above counted every
+                        # declaration (codex or not) in ``declared_by``,
+                        # and the ``_ambiguous_models`` skip just above
+                        # runs before this branch, so a name shared with
+                        # any other backend never reaches either index,
+                        # whatever the declaration order. Pinned by
+                        # ``tests/test_router_codex_by_name.py::test_shared_name_across_codex_chain_is_ambiguous_in_both_lookups``.
                         self._codex_by_name[model_info.name] = name
                         logger.info(
                             "model_route_codex_tier_only",
