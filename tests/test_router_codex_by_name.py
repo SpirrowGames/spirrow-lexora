@@ -197,3 +197,108 @@ def test_codex_behind_a_fallback_wrapper_is_refused_by_name(tmp_path: Path) -> N
         assert info.value.reason == "codex_by_name"
     assert router.get_backend_name_for_model("gem-1") == "gemini"
     assert router.get_backend_name_for_model("t") == "wrapped"
+
+
+SHARED = "shared-1"
+
+
+def _codex(tmp_path: Path, tag: str, models: list[str]) -> BackendSettings:
+    return BackendSettings(
+        type="codex",
+        models=models,
+        codex={"codex_home": str(tmp_path / f"h-{tag}"), "state_db_path": str(tmp_path / f"{tag}.db")},
+    )
+
+
+def _gemini(models: list[str]) -> BackendSettings:
+    return BackendSettings(type="gemini", url="https://example.invalid", models=models)
+
+
+def _collision_backends(tmp_path: Path, case: str) -> dict[str, BackendSettings]:
+    """Backend declarations where ``SHARED`` is declared by two backends.
+
+    Dict order is declaration order, so the ``*_first`` / ``*_second``
+    pairs exercise both registration orders (PR #142 gate round 2,
+    objection 1: a codex declaration first must not slip a non-codex
+    duplicate past the ambiguity check)."""
+    if case == "codex_first":
+        return {"codex": _codex(tmp_path, "a", [CODEX_MODEL, SHARED]), "gemini": _gemini([SHARED, "gem-1"])}
+    if case == "codex_second":
+        return {"gemini": _gemini([SHARED, "gem-1"]), "codex": _codex(tmp_path, "a", [CODEX_MODEL, SHARED])}
+    if case == "two_codex":
+        return {
+            "gemini": _gemini(["gem-1"]),
+            "codex": _codex(tmp_path, "a", [CODEX_MODEL, SHARED]),
+            "codex2": _codex(tmp_path, "b", [CODEX_MODEL, SHARED]),
+        }
+    if case == "wrapper_first":
+        # A fallback wrapper over codex is built after every other backend,
+        # so it is the second writer whatever its YAML position.
+        return {
+            "wrapped": BackendSettings(
+                type="fallback", models=[SHARED], fallback={"primary": "codex", "fallback": "gemini"}
+            ),
+            "codex": _codex(tmp_path, "a", [CODEX_MODEL]),
+            "gemini": _gemini([SHARED, "gem-1"]),
+        }
+    raise AssertionError(case)
+
+
+COLLISION_CASES = ["codex_first", "codex_second", "two_codex", "wrapper_first"]
+
+
+def _collision_router(tmp_path: Path, case: str) -> BackendRouter:
+    routing = RoutingSettings(
+        enabled=True,
+        default_backend="gemini",
+        backends=_collision_backends(tmp_path, case),
+        tiers={"t": TierSettings(backend="gemini", redact=False)},
+    )
+    settings = Settings(routing=routing)
+    return BackendRouter(routing_settings=settings.routing, vllm_settings=settings.vllm)
+
+
+@pytest.mark.parametrize("case", COLLISION_CASES)
+def test_shared_name_across_codex_chain_is_ambiguous_in_both_lookups(tmp_path: Path, case: str) -> None:
+    """R-1a ambiguity wins over the codex by-name refusal, in every
+    registration order and backend combination: a name declared by two
+    backends is ``ambiguous`` through both lookups, never ``codex_by_name``
+    and never routed."""
+    router = _collision_router(tmp_path, case)
+    for lookup in (router.get_backend_for_model, router.get_backend_name_for_model):
+        with pytest.raises(ModelNotFoundError) as info:
+            lookup(SHARED)
+        assert info.value.reason == "ambiguous", (case, lookup.__name__)
+    # The shared name is in neither by-name index, so no index can disagree
+    # with the lookup (advertised == routable).
+    assert SHARED not in router._model_to_backend  # noqa: SLF001
+    assert SHARED not in router._codex_by_name  # noqa: SLF001
+    # The two indexes never share a name.
+    assert not set(router._model_to_backend) & set(router._codex_by_name)  # noqa: SLF001
+    # The unshared names keep their own outcome. Every codex backend must
+    # serve the pinned model first, so two codex chains share it as well:
+    # there it is ambiguous too, not ``codex_by_name``.
+    with pytest.raises(ModelNotFoundError) as info:
+        router.get_backend_for_model(CODEX_MODEL)
+    assert info.value.reason == ("ambiguous" if case == "two_codex" else "codex_by_name")
+    assert router.get_backend_name_for_model("gem-1") == "gemini"
+
+
+@pytest.mark.parametrize("case", COLLISION_CASES)
+@pytest.mark.asyncio
+async def test_shared_name_across_codex_chain_is_not_advertised(tmp_path: Path, case: str) -> None:
+    router = _collision_router(tmp_path, case)
+
+    async def listing() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [{"id": i, "object": "model"} for i in (SHARED, CODEX_MODEL, "gem-1")],
+        }
+
+    for backend in router.backends.values():
+        backend.list_models = MagicMock(side_effect=listing)  # type: ignore[method-assign]
+    ids = [m["id"] for m in (await router.list_all_models())["data"]]
+    assert SHARED not in ids
+    assert CODEX_MODEL not in ids
+    assert "gem-1" in ids
+    assert "t" in ids

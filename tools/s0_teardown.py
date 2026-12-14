@@ -69,6 +69,12 @@ def port_listening(host: str, port: int) -> bool:
         return False
 
 
+#: The measurement port, used by both the dataclass and ``from_env`` when
+#: ``S0_PORT`` is unset. Pinned to config/s0_measurement.yaml by
+#: tests/test_s0_measurement_config.py::test_measurement_port_is_the_one_teardown_and_its_unit_check.
+DEFAULT_PORT = 8119
+
+
 @dataclass
 class Teardown:
     s0_home: Path
@@ -77,7 +83,7 @@ class Teardown:
     prod_config: Path
     prod_python: str
     prod_env_files: list[Path] = field(default_factory=list)
-    port: int = 8119
+    port: int = DEFAULT_PORT
     unit: str = "lexora-s0"
     tier: str = "s0-measure"
     codex_bin: str = "codex"
@@ -100,7 +106,7 @@ class Teardown:
             prod_config=Path(env["PROD_CONFIG"]),
             prod_python=env["PROD_PYTHON"],
             prod_env_files=[Path(p) for p in env.get("PROD_ENV_FILES", "").split(":") if p],
-            port=int(env.get("S0_PORT", "8119")),
+            port=int(env.get("S0_PORT", str(DEFAULT_PORT))),
             unit=env.get("S0_UNIT", "lexora-s0"),
             tier=env.get("S0_TIER", "s0-measure"),
             codex_bin=env.get("CODEX_BIN", "codex"),
