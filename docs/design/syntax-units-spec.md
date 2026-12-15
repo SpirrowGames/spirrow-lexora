@@ -1,5 +1,58 @@
 ---
 spec_id: SPEC-2026-12-07-syntax-units-api
+thread: T-syntax-units-api
+target_repo: spirrow-lexora
+base_branch: develop
+status: active
+canary: not-applicable
+supersedes: []
+obligations:
+  - OBL-SPEC-SCOPE-CLOSURE
+items:
+  - id: SU-1
+    title: "WORKER と AC-11 のサーバ側（admission、待ち時間を含む期限、SIGKILL / reap / restart）"
+    paths:
+      - src/lexora/syntax/worker.py
+      - tests/syntax/test_worker.py
+      - tests/syntax/worker_targets.py
+  - id: SU-2
+    title: "契約の型と PARSE-CAP / BODY-CAP、AC-12（12 MiB + 1 byte で 413）"
+    paths:
+      - src/lexora/syntax/__init__.py
+      - src/lexora/syntax/contract.py
+      - src/lexora/syntax/body_cap.py
+      - tests/syntax/__init__.py
+      - tests/syntax/test_contract.py
+      - tests/syntax/test_body_cap.py
+  - id: SU-3
+    title: "units の選択（D-A'、closure と check C、AC-1/2/6、F-C0/F-C1/F-ERR）"
+    paths:
+      - src/lexora/syntax/units.py
+      - tests/syntax/test_units.py
+  - id: SU-4
+    title: "grammar と grammar_versions（tree-sitter grammar の版を固定）"
+    paths:
+      - src/lexora/syntax/grammars.py
+      - tests/syntax/test_grammars.py
+      - pyproject.toml
+      - uv.lock
+  - id: SU-5
+    title: "POST /v1/syntax/units の route、既定は無効で 404"
+    paths:
+      - src/lexora/syntax/routes.py
+      - src/lexora/config.py
+      - src/lexora/main.py
+      - tests/syntax/test_routes.py
+  - id: SU-6
+    title: "F-DA3（mindwire #525 の core.py）と drift テスト（request_to_prompt と 1baa392 の flatten_for_lexora）。src/lexora/backends/codex.py は request_to_prompt と、それが直接呼ぶ補助関数の、drift の解消に要る変更に限る"
+    paths:
+      - tests/syntax/test_fda3.py
+      - tests/fixtures/mindwire_525/core.py
+      - tests/test_prompt_drift.py
+      - tests/fixtures/mindwire_1baa392/README.md
+      - tests/fixtures/mindwire_1baa392/__init__.py
+      - tests/fixtures/mindwire_1baa392/mindwire_flatten.py
+      - src/lexora/backends/codex.py
 ---
 # T-syntax-units-api — 仕様本文（chatroom からの逐語転記）
 
