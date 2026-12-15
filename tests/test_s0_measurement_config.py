@@ -88,9 +88,50 @@ def test_production_and_measurement_share_no_codex_state() -> None:
 def test_measurement_binds_loopback_on_its_own_port() -> None:
     meas, prod = create_settings(MEASUREMENT), create_settings(PRODUCTION)
     assert meas.server.host == S0_MEASUREMENT_HOST == "127.0.0.1"
-    assert meas.server.port == 8111
+    assert meas.server.port == 8119
     assert meas.s0_guard is not None
     assert meas.s0_guard.production_status_url == "http://127.0.0.1:8110/v1/naysayer/status"
+
+
+#: SNAPSHOT of the ports registered on the services host in the deploy
+#: registry (Magickit ``host_task_targets``). This is a hand-copied snapshot,
+#: not a live read: it was read by Bohr in msg-1402 and re-read by Heisenberg
+#: on 2026-12-12 and 2026-12-14 (cognilens 8111, conclair 8115, lexora 8110, prismind 8112,
+#: vllm-32b 8000). A service registered later is NOT reflected here until
+#: someone updates this set, so this test cannot catch a later collision.
+#: Before deploying the measurement process, re-read the registry and
+#: update this set. 8111 is the production Cognilens. The measurement
+#: process must not take any of them. Not being registered is not proof the
+#: port is free; the bind is checked on the host after deploy (msg-1403 /
+#: msg-1404 start condition 7).
+REGISTERED_SERVICE_PORTS = frozenset({8000, 8110, 8111, 8112, 8115})
+
+
+def test_measurement_port_is_not_a_registered_service_port() -> None:
+    meas = create_settings(MEASUREMENT)
+    assert meas.server.port not in REGISTERED_SERVICE_PORTS
+
+
+def test_measurement_port_is_the_one_teardown_and_its_unit_check() -> None:
+    """The teardown checks nothing listens on the measurement port; it has to
+    be the same port, in the script default and in the unit."""
+    from tests.test_s0_teardown import td
+
+    port = create_settings(MEASUREMENT).server.port
+    assert td.Teardown.__dataclass_fields__["port"].default == port
+    # ``from_env`` with S0_PORT unset is what the unit runs if the line is
+    # ever dropped; it must land on the same port (PR #142 gate round 2,
+    # advisory 3).
+    env = {
+        "S0_HOME": "/srv/s0/home",
+        "S0_WORK": "/srv/s0/work",
+        "S0_SERVICE_USER": "lexora-s0",
+        "PROD_CONFIG": "/etc/lexora/config.yaml",
+        "PROD_PYTHON": "/usr/bin/python3",
+    }
+    assert td.Teardown.from_env(env).port == port
+    unit = (ROOT / "deploy" / "s0" / "lexora-s0-teardown.service").read_text(encoding="utf-8")
+    assert f"Environment=S0_PORT={port}\n" in unit
 
 
 def test_measurement_has_one_codex_only_tier_with_redaction() -> None:
