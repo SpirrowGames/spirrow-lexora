@@ -19,7 +19,7 @@
 
 server:
   host: "127.0.0.1"
-  port: 8111
+  port: 8119
 
 logging:
   format: "json"
