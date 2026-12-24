@@ -237,16 +237,8 @@ def _with_served_by(response: dict[str, Any], backend_router: Any, requested: st
     """
     default_name = backend_router.get_backend_name_for_model(requested)
     name = served_backend(default_name)
-    default_type = backend_router.get_backend_type(default_name) if isinstance(default_name, str) else None
-    backend_type = served_backend_type(default_type)
-    return {
-        **response,
-        SERVED_BY_FIELD: {
-            # A real router answers str; route tests hand in MagicMock routers.
-            "backend": name if isinstance(name, str) else None,
-            "backend_type": backend_type if isinstance(backend_type, str) else None,
-        },
-    }
+    backend_type = served_backend_type(backend_router.get_backend_type(default_name))
+    return {**response, SERVED_BY_FIELD: {"backend": name, "backend_type": backend_type}}
 
 
 def _fail_preflight(

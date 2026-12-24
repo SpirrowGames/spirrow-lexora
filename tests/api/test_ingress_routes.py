@@ -40,7 +40,9 @@ def _wire(app: FastAPI, ingress: TierIngress | None, unrouted: Any = None) -> No
     router = app.dependency_overrides[get_backend_router]()
     router.tier_ingress = MagicMock(return_value=ingress)
     router.get_backend_by_name = MagicMock(side_effect=lambda name: unrouted if name == "gemini" else None)
-    router.get_backend_type = MagicMock(side_effect=lambda name: "gemini" if name == "gemini" else None)
+    # The tier's backend and the unrouted target have different types, so a
+    # response that borrowed the tier's type would be caught.
+    router.get_backend_type = MagicMock(side_effect={"gemini": "gemini", "naysayer-codex": "fallback"}.get)
 
 
 def _rows(db: Path) -> list[tuple[str, str | None, str | None]]:
@@ -120,6 +122,9 @@ class TestN3Route:
         assert response.status_code == 200, response.text
         assert _called(unrouted) and not _called(primary)
         assert _rows(tmp_path / "c.db") == [("gemini", "gemini", None)]
+        if path == "/v1/chat/completions" and not body.get("stream"):
+            # PR #149 gate objection 2: the target's name and type, not the tier's.
+            assert response.json()["lexora"] == {"backend": "gemini", "backend_type": "gemini"}
         expected: dict[str, Any] = {"n3_route": "absent", "tier": body["model"], "unrouted": "gemini"}
         if value is not None:
             expected["n3_route_value"] = value[:32]
