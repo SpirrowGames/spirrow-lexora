@@ -41,15 +41,20 @@ class Host:
         )
         self.env_file = root / "prod" / "environment"
         self.env_file.write_text("LEXORA_CODEX_RO_BINDS=/etc/resolv.conf\n", encoding="utf-8")
+        self.prod_work = root / "prod" / "checkout"
+        self.prod_work.mkdir()
         self.proc = root / "proc"
         self.proc.mkdir()
         self.commands: list[list[str]] = []
+        #: The ``cwd`` each command in ``commands`` was run with.
+        self.cwds: list[Path | None] = []
         self.listening = False
         #: Exit status the fake ``verify_production`` returns.
         self.verify_status = 0
 
-    def runner(self, argv: Sequence[str]) -> int:
+    def runner(self, argv: Sequence[str], cwd: Path | None = None) -> int:
         self.commands.append(list(argv))
+        self.cwds.append(cwd)
         if "lexora.s0.verify_production" in argv:
             return self.verify_status
         if argv[:2] == ["systemctl", "stop"]:
@@ -72,6 +77,7 @@ class Host:
             service_user="lexora",
             prod_config=self.prod_config,
             prod_python="/srv/lexora/.venv/bin/python",
+            prod_work=self.prod_work,
             prod_env_files=[self.env_file],
             proc_root=self.proc,
             runner=self.runner,
@@ -111,7 +117,7 @@ def test_second_run_only_rechecks(host: Host, capsys: pytest.CaptureFixture[str]
 
 
 def test_leftover_process_fails_step1_but_credential_still_goes(host: Host) -> None:
-    def runner_that_does_not_stop(argv: Sequence[str]) -> int:
+    def runner_that_does_not_stop(argv: Sequence[str], cwd: Path | None = None) -> int:
         host.commands.append(list(argv))
         return 0
 
@@ -122,7 +128,7 @@ def test_leftover_process_fails_step1_but_credential_still_goes(host: Host) -> N
 
 def test_production_codex_home_process_is_not_ours(host: Host) -> None:
     host.spawn("300", {"CODEX_HOME": "/srv/lexora/codex-home"})
-    assert host.teardown(runner=lambda argv: 0).run() == 0
+    assert host.teardown(runner=lambda argv, cwd=None: 0).run() == 0
 
 
 def test_listener_left_fails(host: Host) -> None:
@@ -130,7 +136,7 @@ def test_listener_left_fails(host: Host) -> None:
 
 
 def test_failed_logout_does_not_stop_deletion(host: Host) -> None:
-    def runner(argv: Sequence[str]) -> int:
+    def runner(argv: Sequence[str], cwd: Path | None = None) -> int:
         return 1 if argv[-1] == "logout" else 0
 
     assert host.teardown(runner=runner).run() == 0
@@ -181,10 +187,10 @@ def test_verify_runs_the_production_loader_with_env_files_by_path(host: Host) ->
     verify = [c for c in host.commands if "lexora.s0.verify_production" in c]
     assert verify, host.commands
     argv = verify[0]
-    assert argv[:4] == ["/srv/lexora/.venv/bin/python", "-I", "-m", "lexora.s0.verify_production"]
-    assert ["--config", str(host.prod_config)] == argv[4:6]
-    assert ["--env-file", str(host.env_file)] == argv[6:8]
-    assert ["--tier", "s0-measure"] == argv[8:10]
+    assert argv[:5] == ["/srv/lexora/.venv/bin/python", "-B", "-I", "-m", "lexora.s0.verify_production"]
+    assert ["--config", str(host.prod_config)] == argv[5:7]
+    assert ["--env-file", str(host.env_file)] == argv[7:9]
+    assert ["--tier", "s0-measure"] == argv[9:11]
     assert not any("do-not-put-me-in-argv" in a for c in host.commands for a in c)
 
 
@@ -213,6 +219,55 @@ def test_unreadable_required_file_fails_but_teardown_continues(
     assert not (host.s0_work / "config" / "lexora_config.yaml").exists()
 
 
+def test_verify_runs_in_prod_work_with_B_and_nothing_else_does(host: Host) -> None:
+    """msg-1517/1519: verify_production runs in PROD_WORK with -B (every
+    call to it, steps 4 and 5 alike); no other command gets a cwd."""
+    assert host.teardown().run() == 0
+    verify = [i for i, c in enumerate(host.commands) if "lexora.s0.verify_production" in c]
+    assert verify
+    for i in verify:
+        assert host.cwds[i] == host.prod_work
+        assert "-B" in host.commands[i]
+    others = [host.cwds[i] for i in range(len(host.commands)) if i not in verify]
+    assert others and all(cwd is None for cwd in others)
+
+
+def test_verify_exit_2_fails_step4_and_the_run(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    """msg-1513: exit 2 ("could not verify") is a failure, never a success."""
+    host.verify_status = 2
+    assert host.teardown().run() != 0
+    out = capsys.readouterr().out
+    assert "step 4: FAILED" in out and "verify_production exited 2" in out
+    assert "all ok" not in out
+
+
+@pytest.mark.parametrize(
+    "overrides, failed_steps",
+    [
+        ({"prod_work": None}, (4,)),
+        ({"prod_work": Path("relative/checkout")}, (4,)),
+        ({"prod_work": "missing"}, (4,)),
+        ({"prod_python": None}, (4,)),
+        ({"prod_config": None}, (4, 5)),
+    ],
+)
+def test_bad_prod_setting_fails_checks_but_credential_and_config_go(
+    host: Host, overrides: dict[str, object], failed_steps: tuple[int, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """msg-1518 Obj-1 / msg-1519: a missing or malformed PROD_* setting fails
+    the check that needs it (fail-closed, non-zero exit) and is never a
+    reason to skip step 3 or the measurement config removal in step 4."""
+    if overrides.get("prod_work") == "missing":
+        overrides = {"prod_work": host.root / "no-such-checkout"}
+    assert host.teardown(**overrides).run() != 0
+    out = capsys.readouterr().out
+    for n in range(1, 6):
+        assert (f"step {n}: FAILED" in out) == (n in failed_steps), out
+    assert not host.s0_home.exists()
+    assert not (host.s0_work / "config" / "lexora_config.yaml").exists()
+    assert not [c for c in host.commands if "lexora.s0.verify_production" in c]
+
+
 def test_from_env_requires_settings() -> None:
     with pytest.raises(SystemExit):
         td.Teardown.from_env({"S0_HOME": "/srv/lexora/codex-home-s0"})
@@ -220,14 +275,44 @@ def test_from_env_requires_settings() -> None:
         td.Teardown.from_env(
             {"S0_HOME": "/", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x", "PROD_PYTHON": "/p"}
         )
-    with pytest.raises(SystemExit):  # PROD_PYTHON is required (steps 4-5 need the loader)
-        td.Teardown.from_env(
-            {"S0_HOME": "/srv/codex-home-s0", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x"}
-        )
     ok = td.Teardown.from_env(
-        {"S0_HOME": "/srv/codex-home-s0", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora", "PROD_CONFIG": "/x", "PROD_PYTHON": "/p"}
+        {
+            "S0_HOME": "/srv/codex-home-s0",
+            "S0_WORK": "/srv/s0",
+            "S0_SERVICE_USER": "lexora",
+            "PROD_CONFIG": "/x",
+            "PROD_PYTHON": "/p",
+            "PROD_WORK": "/srv/prod",
+        }
     )
-    assert ok.prod_python == "/p"
+    assert ok.prod_python == "/p" and ok.prod_work == Path("/srv/prod")
+
+
+def test_from_env_without_prod_settings_still_starts() -> None:
+    """msg-1519: the PROD_* settings are not start requirements -- the
+    teardown must start (and so reach step 3) without them."""
+    t = td.Teardown.from_env({"S0_HOME": "/srv/codex-home-s0", "S0_WORK": "/srv/s0", "S0_SERVICE_USER": "lexora"})
+    assert t.prod_config is None and t.prod_python is None and t.prod_work is None
+
+
+def test_from_env_without_prod_python_tears_down_but_fails(
+    host: Host, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Replaces the old "PROD_PYTHON missing -> SystemExit" test (msg-1519 §2.3)."""
+    env = {
+        "S0_HOME": str(host.s0_home),
+        "S0_WORK": str(host.s0_work),
+        "S0_SERVICE_USER": "lexora",
+        "PROD_CONFIG": str(host.prod_config),
+        "PROD_WORK": str(host.prod_work),
+    }
+    t = td.Teardown.from_env(env)
+    t.runner, t.proc_root, t.port_probe = host.runner, host.proc, (lambda h, p: False)
+    assert t.run() != 0
+    out = capsys.readouterr().out
+    assert "step 3: ok" in out and "step 4: FAILED" in out and "PROD_PYTHON is not set" in out
+    assert not host.s0_home.exists()
+    assert not (host.s0_work / "config" / "lexora_config.yaml").exists()
 
 
 def test_units_run_the_teardown_on_boot_and_from_the_timer() -> None:
@@ -236,7 +321,7 @@ def test_units_run_the_teardown_on_boot_and_from_the_timer() -> None:
     assert "Type=oneshot" in service
     assert "WantedBy=multi-user.target" in service
     assert "/usr/local/libexec/lexora-s0-teardown" in service
-    for key in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG", "PROD_PYTHON"):
+    for key in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG", "PROD_PYTHON", "PROD_WORK"):
         assert f"Environment={key}=" in service
     assert "Persistent=true" in timer
     assert "Unit=lexora-s0-teardown.service" in timer
