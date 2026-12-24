@@ -76,7 +76,7 @@ class Host:
             s0_work=self.s0_work,
             service_user="lexora",
             prod_config=self.prod_config,
-            prod_python="/srv/lexora/.venv/bin/python",
+            prod_python=str(self.root / "prod" / "venv" / "bin" / "python"),
             prod_work=self.prod_work,
             prod_env_files=[self.env_file],
             proc_root=self.proc,
@@ -187,7 +187,7 @@ def test_verify_runs_the_production_loader_with_env_files_by_path(host: Host) ->
     verify = [c for c in host.commands if "lexora.s0.verify_production" in c]
     assert verify, host.commands
     argv = verify[0]
-    assert argv[:5] == ["/srv/lexora/.venv/bin/python", "-B", "-I", "-m", "lexora.s0.verify_production"]
+    assert argv[:5] == [str(host.root / "prod" / "venv" / "bin" / "python"), "-B", "-I", "-m", "lexora.s0.verify_production"]
     assert ["--config", str(host.prod_config)] == argv[5:7]
     assert ["--env-file", str(host.env_file)] == argv[7:9]
     assert ["--tier", "s0-measure"] == argv[9:11]
@@ -220,8 +220,8 @@ def test_unreadable_required_file_fails_but_teardown_continues(
 
 
 def test_verify_runs_in_prod_work_with_B_and_nothing_else_does(host: Host) -> None:
-    """msg-1517/1519: verify_production runs in PROD_WORK with -B (every
-    call to it, steps 4 and 5 alike); no other command gets a cwd."""
+    """msg-1517/1519: verify_production (called by step 4 only) runs in
+    PROD_WORK with -B; no other command gets a cwd."""
     assert host.teardown().run() == 0
     verify = [i for i, c in enumerate(host.commands) if "lexora.s0.verify_production" in c]
     assert verify
@@ -249,6 +249,11 @@ def test_verify_exit_2_fails_step4_and_the_run(host: Host, capsys: pytest.Captur
         ({"prod_work": "missing"}, (4,)),
         ({"prod_python": None}, (4,)),
         ({"prod_config": None}, (4, 5)),
+        # PR #150 gate round 1: relative paths would resolve against
+        # PROD_WORK in step 4 but against the teardown's cwd in step 5.
+        ({"prod_python": "venv/bin/python"}, (4,)),
+        ({"prod_config": Path("config/lexora_config.yaml")}, (4, 5)),
+        ({"prod_env_files": [Path("environment")]}, (4, 5)),
     ],
 )
 def test_bad_prod_setting_fails_checks_but_credential_and_config_go(

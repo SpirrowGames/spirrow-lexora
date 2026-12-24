@@ -21,9 +21,12 @@ Settings come from the environment (the unit sets them):
   S0_PORT            measurement port on 127.0.0.1 (default 8119)
   S0_UNIT            measurement unit name (default lexora-s0)
   S0_TIER            measurement tier name (default s0-measure)
-  PROD_CONFIG        production lexora_config.yaml (needed by steps 4-5)
-  PROD_ENV_FILES     ':'-separated production environment files (optional)
-  PROD_PYTHON        the production virtualenv's python (needed by step 4):
+  PROD_CONFIG        production lexora_config.yaml (needed by steps 4-5,
+                     absolute)
+  PROD_ENV_FILES     ':'-separated production environment files (optional,
+                     each absolute)
+  PROD_PYTHON        the production virtualenv's python (needed by step 4,
+                     absolute):
                      it runs ``lexora.s0.verify_production`` with it, so the
                      effective settings are checked by the application's
                      own loader (PR #140 gate round 1 objection 5)
@@ -53,10 +56,15 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
-#: Runs a command (optionally in a working directory), returns its exit
-#: status. Never raises for a non-zero exit.
-Runner = Callable[..., int]
+
+class Runner(Protocol):
+    """Runs a command (optionally in a working directory), returns its exit
+    status. Never raises for a non-zero exit."""
+
+    def __call__(self, argv: Sequence[str], cwd: Path | None = None) -> int: ...
+
 
 #: True when something accepts a TCP connection on (host, port).
 PortProbe = Callable[[str, int], bool]
@@ -186,6 +194,26 @@ class Teardown:
 
     # ---- step 4: flag off: remove the measurement config -------------------
 
+    def relative_prod_files(self) -> list[str]:
+        """Problems with PROD_CONFIG / PROD_ENV_FILES as file paths.
+
+        Both must be absolute: step 4 hands them to ``verify_production``
+        running in PROD_WORK while step 5 reads them in this process's cwd,
+        so a relative path would make the two checks read different files.
+        A relative path fails both checks (and never stops the removal).
+        Pinned by
+        ``tests/test_s0_teardown.py::test_bad_prod_setting_fails_checks_but_credential_and_config_go``.
+        """
+        problems = []
+        if self.prod_config is None:
+            problems.append("PROD_CONFIG is not set")
+        elif not os.path.isabs(self.prod_config):
+            problems.append(f"PROD_CONFIG {self.prod_config} is not an absolute path")
+        for path in self.prod_env_files:
+            if not os.path.isabs(path):
+                problems.append(f"PROD_ENV_FILES entry {path} is not an absolute path")
+        return problems
+
     def verify_production(self) -> str | None:
         """Production's effective settings, through the application loader.
 
@@ -204,8 +232,11 @@ class Teardown:
         problems = []
         if not self.prod_python:
             problems.append("PROD_PYTHON is not set")
-        if self.prod_config is None:
-            problems.append("PROD_CONFIG is not set")
+        elif not os.path.isabs(self.prod_python):
+            # A relative interpreter would be resolved against PROD_WORK
+            # (the child's cwd), i.e. picked from the production checkout.
+            problems.append(f"PROD_PYTHON {self.prod_python} is not an absolute path")
+        problems += self.relative_prod_files()
         if self.prod_work is None:
             problems.append("PROD_WORK is not set")
         elif not os.path.isabs(self.prod_work) or not self.prod_work.is_dir():
@@ -243,8 +274,10 @@ class Teardown:
         round 1 objection 4). Pinned by
         ``tests/test_s0_teardown.py::test_unreadable_required_file_fails_but_teardown_continues``.
         """
-        if self.prod_config is None:
-            return "PROD_CONFIG is not set"
+        problems = self.relative_prod_files()
+        if problems:
+            return "; ".join(problems)
+        assert self.prod_config is not None
         unreadable: list[str] = []
         for path in (self.prod_config, *self.prod_env_files):
             text = _read(path)
