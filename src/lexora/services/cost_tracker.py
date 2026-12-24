@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from lexora.backends.answer_route import SUBSCRIPTION_ANSWERS, current_answer_route
+from lexora.backends.answer_route import SUBSCRIPTION_ANSWERS, current_answer_route, served_backend
 from lexora.ingress.context import current_redaction_extent, current_redactions
 from lexora.utils.logging import get_logger
 
@@ -445,8 +445,10 @@ class CostTracker:
         """
         route = current_answer_route()
         answered_by: str | None = None
+        # One function names the serving backend for the ledger and for the
+        # chat-completions response (T-chat-completions-reports-serving-backend).
+        backend = served_backend(backend)
         if route is not None:
-            backend = route.backend
             model = route.model or model
             answered_by = route.answered_by
         if answered_by in SUBSCRIPTION_ANSWERS:

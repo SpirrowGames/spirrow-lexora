@@ -135,6 +135,8 @@ from lexora.backends.answer_route import (
     ANSWERED_BY_CODEX,
     ANSWERED_BY_CODEX_SHADOW,
     ANSWERED_BY_GEMINI_FALLBACK,
+    BACKEND_TYPE_CODEX,
+    BACKEND_TYPE_GEMINI,
     AnswerRoute,
     set_answer_route,
 )
@@ -461,14 +463,20 @@ class FallbackBackend(Backend):
         return self.primary.resolve_model(None)
 
     def _route_codex(self, answered_by: str = ANSWERED_BY_CODEX) -> None:
-        set_answer_route(AnswerRoute(self.primary.name, answered_by, self._codex_model()))
+        # ``primary`` is a ``CodexBackend`` (isinstance-checked in
+        # ``factory.create_fallback_backend``).
+        set_answer_route(
+            AnswerRoute(self.primary.name, answered_by, self._codex_model(), backend_type=BACKEND_TYPE_CODEX)
+        )
 
     def _route_gemini(self, answered_by: str | None) -> None:
         # msg-687 D: a fallback answer is recorded under the constant name;
         # the Gemini answer of shadow mode keeps the Gemini backend's name,
         # exactly as a direct naysayer -> gemini row does today (msg-687 E).
         backend = BACKEND_GEMINI_FALLBACK if answered_by == ANSWERED_BY_GEMINI_FALLBACK else self.fallback_name
-        set_answer_route(AnswerRoute(backend, answered_by))
+        # The fallback side is a ``gemini`` backend: ``RoutingSettings.
+        # _check_fallback_references`` refuses any other type at load.
+        set_answer_route(AnswerRoute(backend, answered_by, backend_type=BACKEND_TYPE_GEMINI))
 
     def _deadline(self) -> float:
         """This request's deadline on the monotonic clock (msg-687 C)."""

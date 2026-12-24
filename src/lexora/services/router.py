@@ -64,6 +64,11 @@ class BackendRouter:
         #: ``/v1/models``. Pinned by
         #: ``tests/test_router_codex_by_name.py::test_by_name_codex_request_is_refused_before_the_backend``.
         self._codex_by_name: dict[str, str] = {}
+        #: Config ``type`` of every backend, by config name (``vllm``,
+        #: ``gemini``, ``fallback`` ...). Read by ``get_backend_type`` so a
+        #: response can say what kind of backend served it
+        #: (T-chat-completions-reports-serving-backend).
+        self._backend_types: dict[str, str] = {}
 
         if self._routing_enabled and routing_settings.backends:
             # Multi-backend mode using factory.
@@ -116,6 +121,7 @@ class BackendRouter:
                     )
                 else:
                     self._backends[name] = create_backend(name, settings)
+                self._backend_types[name] = settings.type
                 self._health_checked[name] = settings.health_check
                 if not settings.health_check:
                     logger.info("backend_health_check_skipped", backend=name)
@@ -209,6 +215,7 @@ class BackendRouter:
                 connect_timeout=vllm_settings.connect_timeout,
                 name="default",
             )
+            self._backend_types["default"] = "vllm"
             self._default_backend_name = "default"
             logger.info(
                 "single_backend_mode",
@@ -515,6 +522,16 @@ class BackendRouter:
             Backend instance or None if not found.
         """
         return self._backends.get(name)
+
+    def get_backend_type(self, name: str) -> str | None:
+        """The config ``type`` of backend ``name`` (``vllm``, ``gemini`` ...).
+
+        None when ``name`` is not a configured backend -- e.g. the ledger's
+        constant ``gemini-fallback``, which names a route, not a backend; its
+        type travels on the ``AnswerRoute`` instead. Never guessed from
+        another name.
+        """
+        return self._backend_types.get(name)
 
     @property
     def default_backend(self) -> Backend:

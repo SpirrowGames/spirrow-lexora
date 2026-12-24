@@ -97,6 +97,9 @@ class TestLedgerThroughTheRoutes:
         response = _client(_wrapper(tmp_path, verified=True), ledger).post(path, json={**body, "stream": stream})
         assert response.status_code == 200, response.text
         assert _rows(tmp_path / "costs.db") == [("codex", "codex", "gpt-5-codex", 0.0, 1, "naysayer")]
+        if path == "/v1/chat/completions" and not stream:
+            # The real ``_route_codex`` writer names the type (PR #149 gate objection 1).
+            assert response.json()["lexora"] == {"backend": "codex", "backend_type": "codex"}
 
     @pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
     @pytest.mark.parametrize(("path", "body"), ROUTES)
@@ -108,6 +111,9 @@ class TestLedgerThroughTheRoutes:
         # msg-687 D: backend is the constant `gemini-fallback`, not the configured name.
         assert (backend, answered_by, model, known, tier) == ("gemini-fallback", "gemini-fallback", GEMINI_MODEL, 1, "naysayer")
         assert cost > 0
+        if path == "/v1/chat/completions" and not stream:
+            # The real ``_route_gemini`` writer, fallback branch.
+            assert response.json()["lexora"] == {"backend": "gemini-fallback", "backend_type": "gemini"}
 
     @pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
     @pytest.mark.parametrize(("path", "body"), ROUTES)
@@ -131,6 +137,8 @@ class TestLedgerThroughTheRoutes:
         response = _client(w, ledger).post("/v1/chat/completions", json={"model": "naysayer", "messages": [{"role": "user", "content": "x"}]})
         assert response.status_code == 200
         assert [r[:2] for r in _rows(tmp_path / "costs.db")] == [("gemini", None)]
+        # The real ``_route_gemini`` writer, shadow branch (answered_by None).
+        assert response.json()["lexora"] == {"backend": "gemini", "backend_type": "gemini"}
 
 
 class TestStatusUnwrapsTheWrapper:
@@ -180,7 +188,7 @@ class TestShouldRecord:
         from lexora.backends.answer_route import AnswerRoute, set_answer_route
 
         def stamped() -> bool:
-            set_answer_route(AnswerRoute(backend="codex", answered_by="codex", model="gpt-5-codex"))
+            set_answer_route(AnswerRoute(backend="codex", answered_by="codex", model="gpt-5-codex", backend_type="codex"))
             return _should_record(0, 0)
 
         assert contextvars.copy_context().run(stamped) is True
