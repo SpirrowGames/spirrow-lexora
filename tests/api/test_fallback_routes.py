@@ -180,7 +180,7 @@ class TestShouldRecord:
         from lexora.backends.answer_route import AnswerRoute, set_answer_route
 
         def stamped() -> bool:
-            set_answer_route(AnswerRoute(backend="codex", answered_by="codex", model="gpt-5-codex"))
+            set_answer_route(AnswerRoute(backend="codex", answered_by="codex", model="gpt-5-codex", backend_type="codex"))
             return _should_record(0, 0)
 
         assert contextvars.copy_context().run(stamped) is True

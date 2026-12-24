@@ -34,7 +34,11 @@ from lexora.api.models import (
     ModelCapabilityInfo,
     StatsResponse,
 )
-from lexora.backends.answer_route import current_answer_route
+from lexora.backends.answer_route import (
+    current_answer_route,
+    served_backend,
+    served_backend_type,
+)
 from lexora.backends.base import BackendError, BackendUpstreamError, UsageSink
 from lexora.backends.codex import CodexBackend
 from lexora.backends.fallback import FallbackBackend
@@ -209,6 +213,40 @@ def _should_record(tokens_input: int, tokens_output: int) -> bool:
     if tokens_input > 0 or tokens_output > 0:
         return True
     return current_answer_route() is not None
+
+
+#: Top-level key of the response field that says which backend served a
+#: non-streaming chat completion (T-chat-completions-reports-serving-backend).
+SERVED_BY_FIELD = "lexora"
+
+
+def _with_served_by(response: dict[str, Any], backend_router: Any, requested: str) -> dict[str, Any]:
+    """``response`` plus ``lexora: {backend, backend_type}``.
+
+    Intended reader: mindwire's question-etiquette judge (Jev), which checks
+    the backend that answered before using the answer.
+
+    ``backend`` is ``served_backend`` of the handler's own name -- the value
+    ``CostTracker.record`` writes to the ledger's ``backend`` column, i.e. the
+    final route after retries and fallback, never the requested ``model``.
+    ``backend_type`` is the route's type, else the router's type for that
+    name. A new dict is returned: the backend's dict is not mutated, and any
+    ``lexora`` key the upstream sent is replaced by Lexora's own value, so an
+    upstream cannot vouch for itself. Pinned by
+    ``tests/api/test_chat_completions_serving_backend.py``.
+    """
+    default_name = backend_router.get_backend_name_for_model(requested)
+    name = served_backend(default_name)
+    default_type = backend_router.get_backend_type(default_name) if isinstance(default_name, str) else None
+    backend_type = served_backend_type(default_type)
+    return {
+        **response,
+        SERVED_BY_FIELD: {
+            # A real router answers str; route tests hand in MagicMock routers.
+            "backend": name if isinstance(name, str) else None,
+            "backend_type": backend_type if isinstance(backend_type, str) else None,
+        },
+    }
 
 
 def _fail_preflight(
@@ -1029,7 +1067,7 @@ async def chat_completions(
             retries=retries,
         )
 
-        return response
+        return _with_served_by(response, backend_router, request.model)
 
     except BackendUpstreamError as e:
         duration = time.monotonic() - start_time

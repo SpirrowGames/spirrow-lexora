@@ -40,6 +40,7 @@ def _wire(app: FastAPI, ingress: TierIngress | None, unrouted: Any = None) -> No
     router = app.dependency_overrides[get_backend_router]()
     router.tier_ingress = MagicMock(return_value=ingress)
     router.get_backend_by_name = MagicMock(side_effect=lambda name: unrouted if name == "gemini" else None)
+    router.get_backend_type = MagicMock(side_effect=lambda name: "gemini" if name == "gemini" else None)
 
 
 def _rows(db: Path) -> list[tuple[str, str | None, str | None]]:
