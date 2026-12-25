@@ -79,3 +79,10 @@ def test_no_grammar_for_other_paths(path: str) -> None:
 
 def test_every_extension_maps_to_a_known_language() -> None:
     assert set(grammars.EXTENSIONS.values()) <= set(grammars.LANGUAGES)
+
+
+def test_grammar_versions_returns_a_fresh_dict_per_call() -> None:
+    # PR #151 gate round 1, Obj-6: mutating one caller's result does not change the next
+    first = grammars.grammar_versions()
+    first.clear()
+    assert grammars.grammar_versions() != {}

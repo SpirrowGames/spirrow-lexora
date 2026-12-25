@@ -81,9 +81,14 @@ def new_parser(lang: str) -> tree_sitter.Parser:
 
 
 @cache
+def _grammar_versions() -> tuple[tuple[str, str], ...]:
+    return tuple((lang, metadata.version(dist)) for lang, (dist, _) in _GRAMMARS.items())
+
+
 def grammar_versions() -> dict[str, str]:
-    """``{lang: version}`` of every grammar this service can parse with."""
-    return {lang: metadata.version(dist) for lang, (dist, _) in _GRAMMARS.items()}
+    """``{lang: version}`` of every grammar this service can parse with (a fresh dict on
+    every call, so a caller mutating it cannot change what later callers see)."""
+    return dict(_grammar_versions())
 
 
 def grammar_distributions() -> dict[str, str]:

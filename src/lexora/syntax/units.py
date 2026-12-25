@@ -80,6 +80,9 @@ _CONTAINERS: dict[str, frozenset[str]] = {
 }
 # the node that holds a container's members
 _BODIES = frozenset({"block", "class_body", "body_statement", "interface_body", "statement_block"})
+# declaration wrappers that can wrap a container (decorators, `export`): treated as the
+# container, with the wrapper's prefix lines counted as header lines
+_WRAPPERS = frozenset({"decorated_definition", "export_statement"})
 _MD_UNITS = frozenset({"paragraph", "fenced_code_block", "indented_code_block"})
 _WS = frozenset(b" \t\r\n\f\v")
 
@@ -142,7 +145,12 @@ class _File:
         a = first_line(node)
         b = max(a, last_line(node))
         # tree-sitter-markdown blocks can end with blank lines; they are not the node's text
-        while b > a and not self.data[self.line_start[b] : min(self.line_start[b + 1], node.end_byte)].strip():
+        while (
+            b > a
+            and not self.data[
+                self.line_start[b] : min(self.line_start[b + 1], node.end_byte)
+            ].strip()
+        ):
             b -= 1
         return a, b
 
@@ -154,17 +162,31 @@ class _File:
             cur = cur.parent
         return d
 
+    def wrapped_container(self, node: tree_sitter.Node) -> tree_sitter.Node | None:
+        """The container a declaration wrapper wraps, else None."""
+        if node.type not in _WRAPPERS:
+            return None
+        for child in node.named_children:
+            if child.type in self.containers:
+                return child
+        return None
+
+    def is_body(self, node: tree_sitter.Node) -> bool:
+        return (
+            node.type in _BODIES and node.parent is not None and node.parent.type in self.containers
+        )
+
     def is_container(self, node: tree_sitter.Node) -> bool:
-        if node.type in self.containers:
+        if node.type in self.containers or self.wrapped_container(node) is not None:
             return True
         return (
-            node.type in _BODIES
-            and node.parent is not None
-            and node.parent.type in self.containers
+            node.type in _BODIES and node.parent is not None and node.parent.type in self.containers
         )
 
     def container_of(self, node: tree_sitter.Node) -> tree_sitter.Node:
         if node.type in self.containers or node.parent is None:
+            return node
+        if self.wrapped_container(node) is not None:
             return node
         return node.parent
 
@@ -177,6 +199,9 @@ class _File:
         return [c for c in container.named_children if c.type not in ("identifier", "constant")]
 
     def header_lines(self, container: tree_sitter.Node) -> tuple[int, int]:
+        inner = self.wrapped_container(container)
+        if inner is not None:  # wrapper prefix up to the wrapped container's header end
+            return first_line(container), self.header_lines(inner)[1]
         start = first_line(container)
         members = self.body_of(container)
         body_start = None
@@ -208,6 +233,10 @@ class _File:
         out = []
         for m in self.body_of(container):
             a, b = self.span(m)
+            if m.is_extra or m.type == "comment":  # comments between members: no context
+                continue
+            if self.wrapped_container(m) is not None:
+                continue
             if a <= lo and hi <= b and m.type not in self.containers:
                 out.append(m)
         return out
@@ -246,6 +275,9 @@ class _File:
             cont = self.container_of(node)
             a, b = self.header_lines(cont)
             accepted.add(cont.id)
+            inner = self.wrapped_container(cont)
+            if inner is not None:
+                accepted.add(inner.id)
             s.update(range(a, b + 1))
             return
         a, b = self.span(node)
@@ -261,6 +293,10 @@ class _File:
                 stack.extend(node.named_children)
                 a, b = self.span(node)
                 if a not in s or all(ln in s for ln in range(a, b + 1)):
+                    continue
+                if self.is_body(node):
+                    # a body wrapper starting on a member's line is not a reason to add the
+                    # class header; uncovered header bytes are left to check C
                     continue
                 if self.is_container(node) and self.container_of(node).id in accepted:
                     continue
@@ -288,6 +324,8 @@ class _File:
             if covered[i - b0] or self.data[i] in _WS:
                 continue
             node = self.root.named_descendant_for_byte_range(i, i + 1)
+            if node is not None and self.is_body(node) and self.data[i] in b";,":
+                continue  # a member separator directly in a class / interface body
             if node is not None and self.is_container(node):
                 if self.container_of(node).id in accepted:
                     continue

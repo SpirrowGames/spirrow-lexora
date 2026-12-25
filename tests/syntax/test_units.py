@@ -115,6 +115,97 @@ def test_change_in_method_takes_only_that_method_with_class_heading() -> None:
     assert res.ranges[0].heading == "class C:"
 
 
+def test_change_in_first_method_does_not_take_the_class_header() -> None:
+    # PR #151 gate round 1, Obj-1: the class-body block starts on the first method's line
+    res = select_units(CLS, "python", [span(3)])
+    assert [(r.start, r.end) for r in res.ranges] == [(2, 3)]
+    assert res.ranges[0].heading == "class C:"
+
+
+DECORATED_CLS = "@dataclass\nclass C:\n    x: int\n    y: int\n"
+
+
+def test_decorated_class_decorator_change_takes_only_prefix_and_header() -> None:
+    # Obj-2: the decorated_definition wrapper is not taken whole (D-A')
+    assert _ranges(DECORATED_CLS, "python", [span(1)]) == [(1, 2)]
+
+
+def test_decorated_class_member_change_takes_only_that_member() -> None:
+    res = select_units(DECORATED_CLS, "python", [span(4)])
+    assert [(r.start, r.end) for r in res.ranges] == [(4, 4)]
+    assert res.ranges[0].heading == "class C:"
+
+
+EXPORT_CLS = "export class C {\n  a() {\n    return 1;\n  }\n  b() {\n    return 2;\n  }\n}\n"
+
+
+def test_export_class_header_change_takes_only_the_header() -> None:
+    # Obj-2: check C meets the `export` keyword; the export_statement is not taken whole
+    assert _ranges(EXPORT_CLS, "javascript", [span(1)]) == [(1, 1)]
+
+
+def test_export_class_method_change_takes_only_that_method() -> None:
+    res = select_units(EXPORT_CLS, "javascript", [span(6)])
+    assert [(r.start, r.end) for r in res.ranges] == [(5, 7)]
+    assert res.ranges[0].heading == "export class C {"
+
+
+CLS_COMMENT = (
+    "class C:\n"  # 1
+    "    def a(self):\n"  # 2
+    "        return 1\n"  # 3
+    "    # explanation\n"  # 4
+    "    def b(self):\n"  # 5
+    "        return 2\n"  # 6
+)
+
+
+def test_f_da1_addition_on_comment_line_between_methods_has_no_context() -> None:
+    # Obj-3: a standalone comment between members is not a member
+    assert _ranges(CLS_COMMENT, "python", [span(4)]) == []
+
+
+# ---- TypeScript / TSX (gate round 1, Obj-4) ----------------------------------
+
+TS_IFACE = "interface I {\n  a: number;\n  b(): string;\n  c: boolean;\n}\n"
+
+
+def test_typescript_interface_member_is_taken_alone() -> None:
+    res = select_units(TS_IFACE, "typescript", [span(3)])
+    assert [(r.start, r.end) for r in res.ranges] == [(3, 3)]
+    assert res.ranges[0].heading == "interface I {"
+
+
+TS_ABSTRACT = "abstract class A {\n  abstract f(): void;\n  g() {\n    return 1;\n  }\n}\n"
+
+
+def test_typescript_abstract_method_signature_is_taken_alone() -> None:
+    res = select_units(TS_ABSTRACT, "typescript", [span(2)])
+    assert [(r.start, r.end) for r in res.ranges] == [(2, 2)]
+    assert res.ranges[0].heading == "abstract class A {"
+
+
+TSX_APP = (
+    "function App() {\n"  # 1
+    "  return (\n"  # 2
+    "    <div>\n"  # 3
+    "      <span>hi</span>\n"  # 4
+    "    </div>\n"  # 5
+    "  );\n"  # 6
+    "}\n"  # 7
+    "\n"  # 8
+    "function Other() {\n"  # 9
+    "  return 1;\n"  # 10
+    "}\n"  # 11
+)
+
+
+def test_tsx_function_with_multiline_jsx_is_taken_whole_without_sibling() -> None:
+    res = select_units(TSX_APP, "tsx", [span(4)])
+    assert [(r.start, r.end) for r in res.ranges] == [(1, 7)]
+    assert res.ranges[0].heading == ""
+
+
 def test_change_on_class_member_outside_methods_takes_that_member() -> None:
     assert _ranges(CLS, "python", [span(8)]) == [(8, 8)]
 
@@ -246,7 +337,10 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
         (COMMENT_BLANK, [span(4)]),
         (TOP_IF, [gap(3)]),
         (TOP_IF, [span(5)]),
+        (CLS, [span(3)]),
         (CLS, [span(6)]),
+        (CLS_COMMENT, [span(4)]),
+        (DECORATED_CLS, [span(4)]),
         (CLS, [span(8)]),
         ("class A: value = 1\n", [span(1)]),
         ("def a():\n    if x:\n        y()\n    else:\n        z()\n", [span(5)]),
@@ -254,5 +348,7 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
 )
 def test_ac2b_python_range_check(src: str, anchors: list) -> None:
     hunks = _ranges(src, "python", anchors)
-    changed = {ln for an in anchors if isinstance(an, SpanAnchor) for ln in range(an.start, an.end + 1)}
+    changed = {
+        ln for an in anchors if isinstance(an, SpanAnchor) for ln in range(an.start, an.end + 1)
+    }
     _check_python(src, changed, hunks)
