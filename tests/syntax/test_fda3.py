@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 from pathlib import Path
 
 import pytest
@@ -38,21 +39,32 @@ from lexora.syntax.units import select_units
 # Stored as ``core.py.snapshot`` so the gate's ``.naysayer-ignore`` can name it (``.py`` is never
 # excludable); it is read as bytes only, never imported or run. The logical language is passed to
 # ``select_units`` explicitly (``"python"``), never derived from this path's suffix.
-FIXTURE = (
-    Path(__file__).resolve().parent.parent / "fixtures" / "mindwire_525" / "core.py.snapshot"
-)
+FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "mindwire_525" / "core.py.snapshot"
 HEAD_BLOB_SHA = "a21133045f3a9506ebee43b367f816f38f00aa3d"
 
-# ``git diff -U0 717d9ba db07efb -- src/spirrow_mindwire/conductor/core.py``: the hunk headers,
-# and the head-side lines each adds. The one deletion (base 3561) is replaced in place by head
-# 3577-3582, so it is covered by that span; there is no pure-deletion gap.
-HUNKS: list[tuple[str, tuple[int, int]]] = [
-    ("@@ -108,0 +109 @@", (109, 109)),  # import, module level (outside Conductor)
-    ("@@ -592,0 +594 @@ class Conductor:", (594, 594)),  # __init__ parameter
-    ("@@ -699,0 +702,4 @@ class Conductor:", (702, 705)),  # __init__ body
-    ("@@ -3521,0 +3528,10 @@ class Conductor:", (3528, 3537)),  # new _resolve_pr_project
-    ("@@ -3561 +3577,6 @@ class Conductor:", (3577, 3582)),  # call site edit
+# ``git diff -U0 717d9ba db07efb -- src/spirrow_mindwire/conductor/core.py``: the hunk headers.
+# ``_head_span`` derives the head-side lines each adds from the header itself, so the recorded
+# diff and the exercised input are one representation. The one deletion (base 3561) is replaced
+# in place by head 3577-3582, so it is covered by that span; there is no pure-deletion gap.
+HUNKS: list[str] = [
+    "@@ -108,0 +109 @@",  # import, module level (outside Conductor)
+    "@@ -592,0 +594 @@ class Conductor:",  # __init__ parameter
+    "@@ -699,0 +702,4 @@ class Conductor:",  # __init__ body
+    "@@ -3521,0 +3528,10 @@ class Conductor:",  # new _resolve_pr_project
+    "@@ -3561 +3577,6 @@ class Conductor:",  # call site edit
 ]
+
+
+def _head_span(header: str) -> tuple[int, int]:
+    """Head-side ``(first, last)`` line of a ``-U0`` hunk header: the only coordinate source."""
+    m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", header)
+    assert m, header
+    start, count = int(m.group(1)), int(m.group(2) or 1)
+    assert count > 0, f"pure deletion has no head span: {header}"
+    return start, start + count - 1
+
+
+SPANS: list[tuple[int, int]] = [_head_span(h) for h in HUNKS]
 
 
 def _git_blob_sha(data: bytes) -> str:
@@ -88,12 +100,12 @@ def conductor_members(source: str) -> list[tuple[str, int, int]]:
 
 @pytest.fixture(scope="module")
 def plus_lines() -> set[int]:
-    return {ln for _, (lo, hi) in HUNKS for ln in range(lo, hi + 1)}
+    return {ln for lo, hi in SPANS for ln in range(lo, hi + 1)}
 
 
 @pytest.fixture(scope="module")
 def returned_lines(source: str) -> set[int]:
-    units = select_units(source, "python", [SpanAnchor(start=lo, end=hi) for _, (lo, hi) in HUNKS])
+    units = select_units(source, "python", [SpanAnchor(start=lo, end=hi) for lo, hi in SPANS])
     assert units.status is FileStatus.OK
     return {ln for r in units.ranges for ln in range(r.start, r.end + 1)}
 
@@ -116,7 +128,6 @@ def test_fixture_is_the_real_head_file(source: str) -> None:
 
 def test_expected_split_of_conductor_members(conductor_members, plus_lines) -> None:
     changed, untouched = _split(conductor_members, plus_lines)
-    names = [m[0] for m in changed]
     # __init__ (594, 702-705), the new _resolve_pr_project (3528-3536) and the method holding
     # the 3577-3582 call-site edit. Line 3537 is the blank line between the two members.
     assert [(m[0], m[1], m[2]) for m in changed] == [
@@ -124,7 +135,6 @@ def test_expected_split_of_conductor_members(conductor_members, plus_lines) -> N
         ("_resolve_pr_project", 3528, 3536),
         ("_post_if_pr_settled", 3538, 3587),
     ]
-    assert names == ["__init__", "_resolve_pr_project", "_post_if_pr_settled"]
     assert len(conductor_members) == 63 and len(untouched) == 60
 
 
