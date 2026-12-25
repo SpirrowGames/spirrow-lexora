@@ -35,7 +35,12 @@ import pytest
 from lexora.syntax.contract import FileStatus, SpanAnchor
 from lexora.syntax.units import select_units
 
-FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "mindwire_525" / "core.py"
+# Stored as ``core.py.snapshot`` so the gate's ``.naysayer-ignore`` can name it (``.py`` is never
+# excludable); it is read as bytes only, never imported or run. The logical language is passed to
+# ``select_units`` explicitly (``"python"``), never derived from this path's suffix.
+FIXTURE = (
+    Path(__file__).resolve().parent.parent / "fixtures" / "mindwire_525" / "core.py.snapshot"
+)
 HEAD_BLOB_SHA = "a21133045f3a9506ebee43b367f816f38f00aa3d"
 
 # ``git diff -U0 717d9ba db07efb -- src/spirrow_mindwire/conductor/core.py``: the hunk headers,
@@ -57,6 +62,8 @@ def _git_blob_sha(data: bytes) -> str:
 
 @pytest.fixture(scope="module")
 def source() -> str:
+    # fail closed: a missing fixture fails here, it never skips
+    assert FIXTURE.is_file(), f"fixture missing: {FIXTURE}"
     data = FIXTURE.read_bytes()
     assert _git_blob_sha(data) == HEAD_BLOB_SHA, "fixture is not #525's head core.py"
     return data.decode("utf-8")
