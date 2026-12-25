@@ -107,12 +107,13 @@ systemctl start lexora-s0-teardown.timer
 
 - **再起動したとき**：service が `multi-user.target` に enable されているので、起動のたびに手順 1〜5 が走ります。期限の前でも後でも、再起動のあとに測定用の認証情報がホストに残ることはありません。期限を過ぎてから起動した場合も同じで、`Persistent=true` の取りこぼし実行に頼りません（記録の無い timer で取りこぼし分が走るかは、ここでは確かめていないため）。測定用 unit `lexora-s0` は transient なので、再起動のあとは戻りません。
 - **再起動しないとき**：timer がログイン時刻から 44 時間後に手順 1〜5 を走らせます（48 時間まで 4 時間の余裕）。
-- **測定を始める前の確認**（§4 の開始条件）：次の 3 つを、出力を添えてこのスレッドに書きます。どれかが違えば始めません。
+- **測定を始める前の確認**（§4 の開始条件）：次の 4 つを、出力を添えてこのスレッドに書きます。どれかが違えば始めません。
   1. `systemctl is-enabled lexora-s0-teardown.service lexora-s0-teardown.timer` がどちらも `enabled`
   2. `systemctl list-timers lexora-s0-teardown.timer` の NEXT が、書いた T0＋44 時間と一致する
   3. `systemd-analyze verify /etc/systemd/system/lexora-s0-teardown.{service,timer}` がエラーを出さない
+  4. （条件 9）`/usr/local/libexec/lexora-s0-teardown` が、`PROD_WORK` の修正（msg-1519）を含む commit の `tools/s0_teardown.py` であること。あわせて、`systemctl show lexora-s0-teardown -p Environment` に出る `PROD_WORK` の値が、`systemctl show spirrow-lexora -p WorkingDirectory` の値と同じであること。報告するのはこの 1 つの値だけで、ほかの環境変数は書きません
 
-`lexora-s0-teardown` は `tools/s0_teardown.py` を `/usr/local/libexec/lexora-s0-teardown` に置いたものです（標準ライブラリだけで動きます。手順 4 の本番設定の確認だけは、unit の `PROD_PYTHON` に書いた本番の virtualenv の python で `lexora.s0.verify_production` を動かします）。unit ファイルは `deploy/s0/` にあり、`<...>` を埋めてから置きます。script は手順 1〜5 をこの順にすべて実行し（前の手順が失敗しても、認証情報を消す手順 3 まで必ず進みます）、どれかの確認に失敗したら非 0 で終わります。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。`tests/test_s0_teardown.py` で固定しています。中身は次のとおりです。
+`lexora-s0-teardown` は `tools/s0_teardown.py` を `/usr/local/libexec/lexora-s0-teardown` に置いたものです（標準ライブラリだけで動きます。手順 4 の本番設定の確認だけは、unit の `PROD_PYTHON` に書いた本番の virtualenv の python で `lexora.s0.verify_production` を動かします）。手順 4 の確認は本番の WorkingDirectory（`PROD_WORK`）から実行する。手で `verify_production` を実行するときも、同じ場所から実行する（loader は作業ディレクトリを基準に `ro_binds` を判定するので、`/` から実行すると本番に痕跡が無くても終了コード 2 になる。msg-1513・1516）。起動時に必須なのは、何を消すかを決める `S0_HOME`・`S0_WORK`・`S0_SERVICE_USER` だけです（パスである `S0_HOME`・`S0_WORK` は、絶対パスで `/` ではないことも確かめます）。`PROD_CONFIG`・`PROD_PYTHON`・`PROD_WORK` は必須で、絶対パスで書きます。`PROD_ENV_FILES` は省略できます（省略すると環境ファイルを使わずに確かめます）が、書いた項目はどれも絶対パスにします（相対パスだと、`PROD_WORK` で動く手順 4 と撤去 script の作業ディレクトリで読む手順 5 が別のファイルを見たり、本番の checkout の中の python を選んだりするため。PR #150 gate 1 回目）。`PROD_CONFIG`・`PROD_PYTHON`・`PROD_WORK` が無い・不正なとき、または `PROD_ENV_FILES` に相対パスの項目があるときは、それを使う手順 4・5 の確認が失敗になりますが、手順 3 と手順 4 の測定用 config の削除は実行されます。unit ファイルは `deploy/s0/` にあり、`<...>` を埋めてから置きます。script は手順 1〜5 をこの順にすべて実行し（前の手順が失敗しても、認証情報を消す手順 3 まで必ず進みます）、どれかの確認に失敗したら非 0 で終わります。すでに撤去済みなら確かめるだけで終わるので、何度走っても害はありません。`tests/test_s0_teardown.py` で固定しています。中身は次のとおりです。
 
 1. `systemctl stop lexora-s0`（unit が無ければそのまま進む）。`CODEX_HOME=$S0_HOME` を持つプロセスが無いことと、測定用ポートで待ち受けが無いことを確かめる
 2. service user で `CODEX_HOME=$S0_HOME codex logout`（失敗しても 3 に進む。トークンの実体は 3 で消える）
