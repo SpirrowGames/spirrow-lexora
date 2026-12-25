@@ -339,6 +339,21 @@ def _comment_or_blank_lines(src: str) -> set[int]:
     return {ln for ln in range(1, n + 1) if ln not in code_lines}
 
 
+def _covering_stmts(node: ast.AST):
+    """Direct child statements of ``node``, plus the statements of any nested class.
+
+    Only an intervening ``ClassDef`` is descended into (a nested class's member counts as
+    covering its outer class's line); every other statement must be covered by a complete
+    direct child, so a hunk truncating nested control flow still fails
+    (``test_ac2b_checker_rejects_truncated_nested_control_flow``).
+    """
+    for c in ast.iter_child_nodes(node):
+        if isinstance(c, ast.stmt):
+            yield c
+            if isinstance(c, ast.ClassDef):
+                yield from _covering_stmts(c)
+
+
 def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> None:
     tree = ast.parse(src)
     funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -350,7 +365,7 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
             start = min([f.lineno] + [d.lineno for d in f.decorator_list])
             assert any(a <= start and (f.end_lineno or 0) <= b for a, b in hunks), (ln, hunks)
     # (ii) a statement overlapping a hunk without being inside it: each of its lines in the
-    # hunk lies in a descendant statement inside the hunk (a nested class's member counts),
+    # hunk lies in a direct child statement inside the hunk (or a nested class's member),
     # or is blank / comment-only
     blank = _comment_or_blank_lines(src)
     for node in ast.walk(tree):
@@ -360,14 +375,7 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
         for a, b in hunks:
             if b < s or e < a or (a <= s and e <= b):
                 continue
-            kids = [
-                c
-                for c in ast.walk(node)
-                if c is not node
-                and isinstance(c, ast.stmt)
-                and a <= c.lineno
-                and (c.end_lineno or 0) <= b
-            ]
+            kids = [c for c in _covering_stmts(node) if a <= c.lineno and (c.end_lineno or 0) <= b]
             for ln in range(max(a, s), min(b, e) + 1):
                 ok = ln in blank or any(c.lineno <= ln <= (c.end_lineno or 0) for c in kids)
                 assert ok, (type(node).__name__, ln, (a, b))
@@ -396,3 +404,11 @@ def test_ac2b_python_range_check(src: str, anchors: list) -> None:
         ln for an in anchors if isinstance(an, SpanAnchor) for ln in range(an.start, an.end + 1)
     }
     _check_python(src, changed, hunks)
+
+
+def test_ac2b_checker_rejects_truncated_nested_control_flow() -> None:
+    # Sensitivity of the independent checker (gate round 3 advisory): a hunk holding only
+    # work() inside two nested ifs truncates the outer if, and must be rejected.
+    src = "if a:\n    if b:\n        work()\n"
+    with pytest.raises(AssertionError):
+        _check_python(src, set(), [(3, 3)])
