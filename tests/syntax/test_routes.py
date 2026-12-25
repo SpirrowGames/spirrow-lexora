@@ -28,6 +28,32 @@ def hang_or_parse(job: list) -> object:
     return parse_job(job)
 
 
+def crash_or_parse(job: list) -> object:
+    """Worker parse function for the tests: a file named ``crash.py`` kills the worker process."""
+    if any(f["path"] == "crash.py" for f in job):
+        os._exit(3)
+    return parse_job(job)
+
+
+def _sized(nbytes: int, *, head: str = "", multibyte: bool = False) -> str:
+    """``head`` padded to exactly ``nbytes`` UTF-8 bytes; with ``multibyte`` the padding is
+    two-byte ``é`` so the character count is well below the byte count."""
+    rest = nbytes - len(head.encode("utf-8"))
+    assert rest >= 0
+    if multibyte:
+        pad = "\u00e9" * (rest // 2) + "a" * (rest % 2)
+    else:
+        pad = "a" * rest
+    out = head + pad
+    assert len(out.encode("utf-8")) == nbytes
+    return out
+
+
+def _raw(body: dict) -> bytes:
+    # non-ASCII stays UTF-8 on the wire, so the body size tracks the content bytes
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
 def _file(path: str = "a.py", content: str = PY, anchors=None, blob_sha: str | None = None):
     return {
         "path": path,
@@ -155,6 +181,97 @@ async def test_request_over_file_limit_is_413(mounted):
     assert r.status_code == 413
 
 
+# -- PARSE-CAP content byte limits over HTTP (gate round 1, Obj-1-1) ------------------------
+def _py_of(nbytes: int, *, multibyte: bool) -> str:
+    # a valid Python file: PY, then a trailing comment padded to exactly ``nbytes`` bytes
+    return _sized(nbytes - 1, head=PY + "# ", multibyte=multibyte) + "\n"
+
+
+@pytest.mark.parametrize("multibyte", [False, True])
+async def test_file_exactly_1mib_is_parsed(mounted, multibyte):
+    from lexora.syntax.contract import PARSE_CAP_FILE_BYTES
+
+    c, _ = mounted()
+    big = _py_of(PARSE_CAP_FILE_BYTES, multibyte=multibyte)
+    assert len(big.encode("utf-8")) == PARSE_CAP_FILE_BYTES
+    async with c:
+        r = await c.post(
+            SYNTAX_UNITS_PATH,
+            content=_raw(_body(_file(path="big.py", content=big), _file())),
+            headers={"content-type": "application/json"},
+        )
+    assert r.status_code == 200
+    assert [f["status"] for f in r.json()["files"]] == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("multibyte", [False, True])
+async def test_file_one_byte_over_1mib_is_unparsed_sibling_ok(mounted, multibyte):
+    from lexora.syntax.contract import PARSE_CAP_FILE_BYTES
+
+    c, _ = mounted()
+    big = _py_of(PARSE_CAP_FILE_BYTES + 1, multibyte=multibyte)
+    if multibyte:
+        # a character count would pass this file: the limit has to be in bytes
+        assert len(big) < PARSE_CAP_FILE_BYTES
+    async with c:
+        r = await c.post(
+            SYNTAX_UNITS_PATH,
+            content=_raw(_body(_file(), _file(path="big.py", content=big), _file(path="c.py"))),
+            headers={"content-type": "application/json"},
+        )
+    assert r.status_code == 200
+    files = r.json()["files"]
+    assert [f["status"] for f in files] == ["ok", "unparsed", "ok"]
+    assert [f["path"] for f in files] == ["a.py", "big.py", "c.py"]
+    assert files[1]["ranges"] == []
+
+
+def _aggregate_files(total: int, *, multibyte: bool) -> list[dict]:
+    """``.txt`` files (no grammar, so no parse cost) whose contents total ``total`` UTF-8 bytes,
+    each at most 1 MiB."""
+    from lexora.syntax.contract import PARSE_CAP_FILE_BYTES
+
+    sizes = []
+    left = total
+    while left > 0:
+        sizes.append(min(PARSE_CAP_FILE_BYTES, left))
+        left -= sizes[-1]
+    return [
+        _file(path=f"f{i}.txt", content=_sized(n, multibyte=multibyte), anchors=[])
+        for i, n in enumerate(sizes)
+    ]
+
+
+@pytest.mark.parametrize("multibyte", [False, True])
+async def test_request_content_exactly_8mib_is_not_413(mounted, multibyte):
+    from lexora.syntax.contract import PARSE_CAP_REQUEST_BYTES
+
+    c, _ = mounted()
+    files = _aggregate_files(PARSE_CAP_REQUEST_BYTES, multibyte=multibyte)
+    raw = _raw(_body(*files))
+    assert len(raw) <= BODY_CAP_BYTES
+    async with c:
+        r = await c.post(SYNTAX_UNITS_PATH, content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 200
+    assert {f["status"] for f in r.json()["files"]} == {"no_grammar"}
+
+
+@pytest.mark.parametrize("multibyte", [False, True])
+async def test_request_content_one_byte_over_8mib_is_413(mounted, multibyte):
+    from lexora.syntax.contract import PARSE_CAP_REQUEST_BYTES
+
+    c, _ = mounted()
+    files = _aggregate_files(PARSE_CAP_REQUEST_BYTES + 1, multibyte=multibyte)
+    raw = _raw(_body(*files))
+    # below the 12 MiB body cap, so it is the content limit that answers, not SU-2's guard
+    assert len(raw) < BODY_CAP_BYTES
+    if multibyte:
+        assert sum(len(f["content"]) for f in files) < PARSE_CAP_REQUEST_BYTES
+    async with c:
+        r = await c.post(SYNTAX_UNITS_PATH, content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 413
+
+
 # -- AC-12 over HTTP ---------------------------------------------------------------------------
 async def test_ac12_body_one_byte_over_cap_is_413(mounted):
     c, _ = mounted()
@@ -202,6 +319,29 @@ async def test_ac11_timeout_then_next_request_succeeds(mounted):
         r2 = await c.post(SYNTAX_UNITS_PATH, json=_body(_file()))
     assert r2.status_code == 200 and r2.json()["files"][0]["status"] == "ok"
     assert ep.pool.worker_pid == new_pid
+
+
+async def test_worker_crash_is_all_unparsed_then_next_request_succeeds(mounted):
+    """Gate round 1, Obj-1-2: a worker that exits mid-job gives a 200 with every file
+    `unparsed`, in request order; the worker is replaced and the next request succeeds."""
+    c, ep = mounted(parse_fn=crash_or_parse, deadline_s=20.0)
+    async with c:
+        r0 = await c.post(SYNTAX_UNITS_PATH, json=_body(_file()))
+        assert r0.status_code == 200 and r0.json()["files"][0]["status"] == "ok"
+        old_pid = ep.pool.worker_pid
+        r1 = await c.post(
+            SYNTAX_UNITS_PATH,
+            json=_body(_file(), _file(path="crash.py"), _file(path="n.txt", content="x")),
+        )
+        assert r1.status_code == 200
+        files = r1.json()["files"]
+        assert [f["path"] for f in files] == ["a.py", "crash.py", "n.txt"]
+        assert [f["status"] for f in files] == ["unparsed", "unparsed", "unparsed"]
+        assert all(f["ranges"] == [] for f in files)
+        assert ep.pool.restarts == 1
+        assert ep.pool.worker_pid is not None and ep.pool.worker_pid != old_pid
+        r2 = await c.post(SYNTAX_UNITS_PATH, json=_body(_file()))
+    assert r2.status_code == 200 and r2.json()["files"][0]["status"] == "ok"
 
 
 async def test_ac11_full_queue_is_503(mounted):
