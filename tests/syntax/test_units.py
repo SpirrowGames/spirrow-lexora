@@ -136,6 +136,45 @@ def test_decorated_class_member_change_takes_only_that_member() -> None:
     assert res.ranges[0].heading == "class C:"
 
 
+NESTED_DECORATED_CLS = (
+    "class Outer:\n"  # 1
+    "    @dataclass\n"  # 2
+    "    class Inner:\n"  # 3
+    "        x: int\n"  # 4
+    "        y: int\n"  # 5
+)
+
+
+def test_nested_decorated_class_decorator_change_takes_prefix_and_header() -> None:
+    # round-2 Obj-1: the decorated_definition member of Outer reaches the header-only path
+    res = select_units(NESTED_DECORATED_CLS, "python", [span(2)])
+    assert [(r.start, r.end) for r in res.ranges] == [(2, 3)]
+    assert res.ranges[0].heading == "class Outer:"
+
+
+def test_nested_decorated_class_member_change_takes_only_that_member() -> None:
+    res = select_units(NESTED_DECORATED_CLS, "python", [span(5)])
+    assert [(r.start, r.end) for r in res.ranges] == [(5, 5)]
+    assert res.ranges[0].heading == "class Outer: > class Inner:"
+
+
+DECLARE_CLS = "declare class C {\n  a(): void;\n  b(): void;\n}\n"
+EXPORT_DECLARE_CLS = "export declare class C {\n  a(): void;\n  b(): void;\n}\n"
+
+
+@pytest.mark.parametrize("src", [DECLARE_CLS, EXPORT_DECLARE_CLS])
+def test_ambient_class_header_change_takes_only_the_header(src: str) -> None:
+    # round-2 Obj-2: `declare` / `export declare` wrapper chains are not taken whole (D-A')
+    assert _ranges(src, "typescript", [span(1)]) == [(1, 1)]
+
+
+@pytest.mark.parametrize("src", [DECLARE_CLS, EXPORT_DECLARE_CLS])
+def test_ambient_class_member_change_takes_only_that_member(src: str) -> None:
+    res = select_units(src, "typescript", [span(3)])
+    assert [(r.start, r.end) for r in res.ranges] == [(3, 3)]
+    assert res.ranges[0].heading == src.splitlines()[0]
+
+
 EXPORT_CLS = "export class C {\n  a() {\n    return 1;\n  }\n  b() {\n    return 2;\n  }\n}\n"
 
 
@@ -311,7 +350,8 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
             start = min([f.lineno] + [d.lineno for d in f.decorator_list])
             assert any(a <= start and (f.end_lineno or 0) <= b for a, b in hunks), (ln, hunks)
     # (ii) a statement overlapping a hunk without being inside it: each of its lines in the
-    # hunk lies in a child statement inside the hunk, or is blank / comment-only
+    # hunk lies in a descendant statement inside the hunk (a nested class's member counts),
+    # or is blank / comment-only
     blank = _comment_or_blank_lines(src)
     for node in ast.walk(tree):
         if not isinstance(node, ast.stmt):
@@ -322,8 +362,11 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
                 continue
             kids = [
                 c
-                for c in ast.iter_child_nodes(node)
-                if isinstance(c, ast.stmt) and a <= c.lineno and (c.end_lineno or 0) <= b
+                for c in ast.walk(node)
+                if c is not node
+                and isinstance(c, ast.stmt)
+                and a <= c.lineno
+                and (c.end_lineno or 0) <= b
             ]
             for ln in range(max(a, s), min(b, e) + 1):
                 ok = ln in blank or any(c.lineno <= ln <= (c.end_lineno or 0) for c in kids)
@@ -341,6 +384,7 @@ def _check_python(src: str, changed: set[int], hunks: list[tuple[int, int]]) -> 
         (CLS, [span(6)]),
         (CLS_COMMENT, [span(4)]),
         (DECORATED_CLS, [span(4)]),
+        (NESTED_DECORATED_CLS, [span(5)]),
         (CLS, [span(8)]),
         ("class A: value = 1\n", [span(1)]),
         ("def a():\n    if x:\n        y()\n    else:\n        z()\n", [span(5)]),

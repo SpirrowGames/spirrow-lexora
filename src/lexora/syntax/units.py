@@ -80,9 +80,10 @@ _CONTAINERS: dict[str, frozenset[str]] = {
 }
 # the node that holds a container's members
 _BODIES = frozenset({"block", "class_body", "body_statement", "interface_body", "statement_block"})
-# declaration wrappers that can wrap a container (decorators, `export`): treated as the
-# container, with the wrapper's prefix lines counted as header lines
-_WRAPPERS = frozenset({"decorated_definition", "export_statement"})
+# declaration wrappers that can wrap a container (decorators, `export`, TypeScript `declare`),
+# possibly nested (`export declare class`): treated as the container, with the wrappers'
+# prefix lines counted as header lines
+_WRAPPERS = frozenset({"decorated_definition", "export_statement", "ambient_declaration"})
 _MD_UNITS = frozenset({"paragraph", "fenced_code_block", "indented_code_block"})
 _WS = frozenset(b" \t\r\n\f\v")
 
@@ -162,14 +163,31 @@ class _File:
             cur = cur.parent
         return d
 
+    def wrapper_chain(self, node: tree_sitter.Node) -> list[tree_sitter.Node]:
+        """The chain of declaration wrappers from ``node`` down to the container it wraps.
+
+        Empty if ``node`` is not a wrapper or the chain does not end in a container.
+        """
+        chain: list[tree_sitter.Node] = []
+        cur = node
+        while cur.type in _WRAPPERS:
+            nxt = None
+            for child in cur.named_children:
+                if child.type in self.containers or child.type in _WRAPPERS:
+                    nxt = child
+                    break
+            if nxt is None:
+                return []
+            chain.append(cur)
+            cur = nxt
+        if not chain or cur.type not in self.containers:
+            return []
+        return [*chain, cur]
+
     def wrapped_container(self, node: tree_sitter.Node) -> tree_sitter.Node | None:
-        """The container a declaration wrapper wraps, else None."""
-        if node.type not in _WRAPPERS:
-            return None
-        for child in node.named_children:
-            if child.type in self.containers:
-                return child
-        return None
+        """The container a (chain of) declaration wrapper(s) wraps, else None."""
+        chain = self.wrapper_chain(node)
+        return chain[-1] if chain else None
 
     def is_body(self, node: tree_sitter.Node) -> bool:
         return (
@@ -179,9 +197,7 @@ class _File:
     def is_container(self, node: tree_sitter.Node) -> bool:
         if node.type in self.containers or self.wrapped_container(node) is not None:
             return True
-        return (
-            node.type in _BODIES and node.parent is not None and node.parent.type in self.containers
-        )
+        return self.is_body(node)
 
     def container_of(self, node: tree_sitter.Node) -> tree_sitter.Node:
         if node.type in self.containers or node.parent is None:
@@ -235,8 +251,6 @@ class _File:
             a, b = self.span(m)
             if m.is_extra or m.type == "comment":  # comments between members: no context
                 continue
-            if self.wrapped_container(m) is not None:
-                continue
             if a <= lo and hi <= b and m.type not in self.containers:
                 out.append(m)
         return out
@@ -275,9 +289,8 @@ class _File:
             cont = self.container_of(node)
             a, b = self.header_lines(cont)
             accepted.add(cont.id)
-            inner = self.wrapped_container(cont)
-            if inner is not None:
-                accepted.add(inner.id)
+            for link in self.wrapper_chain(cont):
+                accepted.add(link.id)
             s.update(range(a, b + 1))
             return
         a, b = self.span(node)
