@@ -21,13 +21,27 @@ Settings come from the environment (the unit sets them):
   S0_PORT            measurement port on 127.0.0.1 (default 8119)
   S0_UNIT            measurement unit name (default lexora-s0)
   S0_TIER            measurement tier name (default s0-measure)
-  PROD_CONFIG        production lexora_config.yaml (required)
-  PROD_ENV_FILES     ':'-separated production environment files (optional)
-  PROD_PYTHON        the production virtualenv's python (required): steps 4-5
-                     run ``lexora.s0.verify_production`` with it, so the
+  PROD_CONFIG        production lexora_config.yaml (needed by steps 4-5,
+                     absolute)
+  PROD_ENV_FILES     ':'-separated production environment files (optional,
+                     each absolute)
+  PROD_PYTHON        the production virtualenv's python (needed by step 4,
+                     absolute):
+                     it runs ``lexora.s0.verify_production`` with it, so the
                      effective settings are checked by the application's
                      own loader (PR #140 gate round 1 objection 5)
+  PROD_WORK          the production unit's WorkingDirectory (needed by step
+                     4, absolute): ``verify_production`` runs there, because
+                     the loader judges ``ro_binds`` against its cwd
   CODEX_BIN          codex executable (default codex)
+
+Only the S0_* settings, which decide what is deleted, are required at start
+(S0_HOME and S0_WORK must also be absolute and not /). The PROD_* settings
+are used only by the checks in steps 4-5: one that is missing or malformed
+fails the check that needs it, while steps 1-3 and the removal of the
+measurement config in step 4 still run, so a check setting can never keep
+the credential on the host (T-naysayer-tool-roundtrip-s0 msg-1518/1519).
+Pinned by ``tests/test_s0_teardown.py::test_bad_prod_setting_fails_checks_but_credential_and_config_go``.
 
 Pinned by ``tests/test_s0_teardown.py``.
 """
@@ -42,9 +56,15 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
-#: Runs a command, returns its exit status. Never raises for a non-zero exit.
-Runner = Callable[[Sequence[str]], int]
+
+class Runner(Protocol):
+    """Runs a command (optionally in a working directory), returns its exit
+    status. Never raises for a non-zero exit."""
+
+    def __call__(self, argv: Sequence[str], cwd: Path | None = None) -> int: ...
+
 
 #: True when something accepts a TCP connection on (host, port).
 PortProbe = Callable[[str, int], bool]
@@ -53,9 +73,9 @@ PortProbe = Callable[[str, int], bool]
 S0_HOME_MARKER = "codex-home-s0"
 
 
-def run_command(argv: Sequence[str]) -> int:
+def run_command(argv: Sequence[str], cwd: Path | None = None) -> int:
     try:
-        return subprocess.run(list(argv), check=False, timeout=120).returncode
+        return subprocess.run(list(argv), check=False, timeout=120, cwd=cwd).returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"  command {argv[0]!r} could not run: {exc}")
         return 127
@@ -80,8 +100,9 @@ class Teardown:
     s0_home: Path
     s0_work: Path
     service_user: str
-    prod_config: Path
-    prod_python: str
+    prod_config: Path | None
+    prod_python: str | None
+    prod_work: Path | None = None
     prod_env_files: list[Path] = field(default_factory=list)
     port: int = DEFAULT_PORT
     unit: str = "lexora-s0"
@@ -93,7 +114,7 @@ class Teardown:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Teardown":
-        missing = [k for k in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER", "PROD_CONFIG", "PROD_PYTHON") if not env.get(k)]
+        missing = [k for k in ("S0_HOME", "S0_WORK", "S0_SERVICE_USER") if not env.get(k)]
         if missing:
             raise SystemExit(f"lexora-s0-teardown: missing settings {missing}")
         for key in ("S0_HOME", "S0_WORK"):
@@ -103,8 +124,9 @@ class Teardown:
             s0_home=Path(env["S0_HOME"]),
             s0_work=Path(env["S0_WORK"]),
             service_user=env["S0_SERVICE_USER"],
-            prod_config=Path(env["PROD_CONFIG"]),
-            prod_python=env["PROD_PYTHON"],
+            prod_config=Path(env["PROD_CONFIG"]) if env.get("PROD_CONFIG") else None,
+            prod_python=env.get("PROD_PYTHON") or None,
+            prod_work=Path(env["PROD_WORK"]) if env.get("PROD_WORK") else None,
             prod_env_files=[Path(p) for p in env.get("PROD_ENV_FILES", "").split(":") if p],
             port=int(env.get("S0_PORT", str(DEFAULT_PORT))),
             unit=env.get("S0_UNIT", "lexora-s0"),
@@ -172,6 +194,26 @@ class Teardown:
 
     # ---- step 4: flag off: remove the measurement config -------------------
 
+    def relative_prod_files(self) -> list[str]:
+        """Problems with PROD_CONFIG / PROD_ENV_FILES as file paths.
+
+        Both must be absolute: step 4 hands them to ``verify_production``
+        running in PROD_WORK while step 5 reads them in this process's cwd,
+        so a relative path would make the two checks read different files.
+        A relative path fails both checks (and never stops the removal).
+        Pinned by
+        ``tests/test_s0_teardown.py::test_bad_prod_setting_fails_checks_but_credential_and_config_go``.
+        """
+        problems = []
+        if self.prod_config is None:
+            problems.append("PROD_CONFIG is not set")
+        elif not os.path.isabs(self.prod_config):
+            problems.append(f"PROD_CONFIG {self.prod_config} is not an absolute path")
+        for path in self.prod_env_files:
+            if not os.path.isabs(path):
+                problems.append(f"PROD_ENV_FILES entry {path} is not an absolute path")
+        return problems
+
     def verify_production(self) -> str | None:
         """Production's effective settings, through the application loader.
 
@@ -181,12 +223,32 @@ class Teardown:
         the check could not be made) fails the step. Pinned by
         ``tests/test_s0_teardown.py::test_effective_config_trace_fails`` and
         ``tests/test_s0_verify_production.py``.
+
+        It runs in ``prod_work`` (the production WorkingDirectory) with
+        ``-B``, so the loader judges what production's own loader judges
+        and no root-owned ``.pyc`` is left in the production tree. Pinned by
+        ``tests/test_s0_teardown.py::test_verify_runs_in_prod_work_with_B_and_nothing_else_does``.
         """
-        argv = [self.prod_python, "-I", "-m", "lexora.s0.verify_production", "--config", str(self.prod_config)]
+        problems = []
+        if not self.prod_python:
+            problems.append("PROD_PYTHON is not set")
+        elif not os.path.isabs(self.prod_python):
+            # A relative interpreter would be resolved against PROD_WORK
+            # (the child's cwd), i.e. picked from the production checkout.
+            problems.append(f"PROD_PYTHON {self.prod_python} is not an absolute path")
+        problems += self.relative_prod_files()
+        if self.prod_work is None:
+            problems.append("PROD_WORK is not set")
+        elif not os.path.isabs(self.prod_work) or not self.prod_work.is_dir():
+            problems.append(f"PROD_WORK {self.prod_work} is not an absolute path to a directory")
+        if problems:
+            return "production effective settings not checked: " + "; ".join(problems)
+        assert self.prod_python is not None and self.prod_config is not None and self.prod_work is not None
+        argv = [self.prod_python, "-B", "-I", "-m", "lexora.s0.verify_production", "--config", str(self.prod_config)]
         for path in self.prod_env_files:
             argv += ["--env-file", str(path)]
         argv += ["--tier", self.tier]
-        status = self.runner(argv)
+        status = self.runner(argv, cwd=self.prod_work)
         if status != 0:
             return f"production effective settings not verified clean (verify_production exited {status})"
         return None
@@ -212,6 +274,10 @@ class Teardown:
         round 1 objection 4). Pinned by
         ``tests/test_s0_teardown.py::test_unreadable_required_file_fails_but_teardown_continues``.
         """
+        problems = self.relative_prod_files()
+        if problems:
+            return "; ".join(problems)
+        assert self.prod_config is not None
         unreadable: list[str] = []
         for path in (self.prod_config, *self.prod_env_files):
             text = _read(path)

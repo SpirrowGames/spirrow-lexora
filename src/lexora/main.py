@@ -134,6 +134,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if s0_guard is not None:
         await s0_guard.stop()
     await app.state.backend_router.close()
+    syntax_units = getattr(app.state, "syntax_units", None)
+    if syntax_units is not None:
+        syntax_units.close()
     for lock in getattr(app.state, "codex_locks", []):
         lock.release()
     decision_log = getattr(app.state, "decision_log", None)
@@ -227,6 +230,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Include API routes
     app.include_router(router)
     app.include_router(decide_router)
+
+    # POST /v1/syntax/units (T-syntax-units-api SU-5): mounted only when switched on, so a
+    # plain start answers 404 (tests/syntax/test_routes.py::test_plain_start_answers_404).
+    from lexora.syntax.routes import install as install_syntax_units
+
+    app.state.syntax_units = install_syntax_units(app, settings.syntax_units.enabled)
 
     # ModelNotFoundError -> 404 in the caller's dialect (T-silent-routing
     # R-1a / R-2). Registered as a global handler so every endpoint that

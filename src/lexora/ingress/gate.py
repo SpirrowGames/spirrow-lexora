@@ -363,7 +363,12 @@ def apply_ingress(
         if n3_route is not None:
             fields["n3_route_value"] = n3_route[:N3_ROUTE_VALUE_LOG_CHARS]
         logger.info("n3_route_unrouted", n3_route="absent", **fields)
-        route = AnswerRoute(backend=unrouted_name, answered_by=unrouted_name)  # type: ignore[arg-type]
+        # The type comes from the router's table for the resolved name, never
+        # from the tier's backend (Einstein advisory 2).
+        unrouted_type = backend_router.get_backend_type(unrouted_name)
+        if not isinstance(unrouted_type, str):  # unreachable: a configured backend has a type
+            raise RuntimeError(f"tier '{requested}' has an 'unrouted' backend with no type")
+        route = AnswerRoute(backend=unrouted_name, answered_by=unrouted_name, backend_type=unrouted_type)  # type: ignore[arg-type]
         backend = target
 
     redactions: str | None = None

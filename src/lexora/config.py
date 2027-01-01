@@ -992,6 +992,19 @@ class RateLimitSettings(BaseModel):
     default_burst: int = Field(default=20, description="Default burst size")
 
 
+class SyntaxUnitsSettings(BaseModel):
+    """``POST /v1/syntax/units`` (T-syntax-units-api SU-5).
+
+    Off by default: with ``enabled`` false the route is not mounted and the path answers 404
+    (``tests/syntax/test_routes.py::test_plain_start_answers_404``). Switching it on in
+    production needs ADR-24 permission; this setting only makes the switch possible.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=False, description="Mount POST /v1/syntax/units")
+
+
 class RetrySettings(BaseModel):
     """Retry settings."""
 
@@ -1037,6 +1050,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     decision: DecisionSettings = Field(default_factory=DecisionSettings)
+    syntax_units: SyntaxUnitsSettings = Field(default_factory=SyntaxUnitsSettings)
     s0_guard: S0GuardSettings | None = Field(
         default=None,
         description="S0 measurement process only; see S0GuardSettings.",

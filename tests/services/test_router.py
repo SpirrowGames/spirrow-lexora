@@ -708,3 +708,26 @@ class TestBackendRouterListModelsTierEntries:
         assert entry["owned_by"] == "lexora"
         assert entry["created"] == 0
         assert entry["created"] != 1756600000
+
+
+class TestBackendTypeTable:
+    """``get_backend_type`` reads each configured backend's ``type`` in
+    multi-backend mode (PR #149 gate objection 3)."""
+
+    def test_enabled_router_answers_each_configured_type(self) -> None:
+        routing_settings = RoutingSettings(
+            enabled=True,
+            default_backend="light",
+            backends={
+                "light": BackendSettings(type="vllm", url="http://localhost:8001", models=["model-a"]),
+                "cloud": BackendSettings(
+                    type="openai_compatible", url="https://api.openai.com", api_key="sk-test", models=["gpt-4"]
+                ),
+            },
+        )
+        router = BackendRouter(routing_settings=routing_settings, vllm_settings=VLLMSettings(url="http://localhost:8000"))
+
+        assert router.get_backend_type("light") == "vllm"
+        assert router.get_backend_type("cloud") == "openai_compatible"
+        assert router.get_backend_type("gemini-fallback") is None
+        assert router.get_backend_type("default") is None
